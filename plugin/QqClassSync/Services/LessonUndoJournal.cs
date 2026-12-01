@@ -21,6 +21,9 @@ public sealed class LessonUndoJournal
 
     private const int MaxKeepDays = 7;
 
+    /// <summary>历史记录上限：超过就丢最旧的，避免文件无限膨胀。</summary>
+    private const int MaxRecords = 50;
+
     private readonly List<LessonPatchRecord> _records;
     private readonly List<OverlayRecord> _overlays;
 
@@ -65,8 +68,25 @@ public sealed class LessonUndoJournal
         return journal;
     }
 
-    /// <summary>追加一条改动记录。</summary>
-    public void Add(LessonPatchRecord record) => _records.Add(record);
+    /// <summary>追加一条改动记录（超过 50 条时丢最旧的）。</summary>
+    public void Add(LessonPatchRecord record)
+    {
+        _records.Add(record);
+        if (_records.Count <= MaxRecords)
+        {
+            return;
+        }
+
+        _records.Sort((a, b) => a.CreatedAt.CompareTo(b.CreatedAt));
+        _records.RemoveRange(0, _records.Count - MaxRecords);
+    }
+
+    /// <summary>最近 N 条改动（新的在前），供胶囊历史面板展示。</summary>
+    public IReadOnlyList<LessonPatchRecord> Recent(int count) =>
+        _records
+            .OrderByDescending(r => r.CreatedAt)
+            .Take(Math.Max(0, count))
+            .ToList();
 
     /// <summary>某天某节的全部改动记录（按时间先后）。</summary>
     public IReadOnlyList<LessonPatchRecord> ForLesson(DateTime date, int lesson) =>

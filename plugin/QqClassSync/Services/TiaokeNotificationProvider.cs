@@ -460,7 +460,7 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
         BatchPatchOutcome outcome;
         try
         {
-            outcome = await Dispatcher.UIThread.InvokeAsync(() => ExecuteOnUiThread(commands));
+            outcome = await Dispatcher.UIThread.InvokeAsync(() => ExecuteOnUiThread(commands, source));
         }
         catch (Exception ex)
         {
@@ -519,7 +519,7 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
     }
 
     /// <summary>在 UI 线程内执行：撤销 + 调课/互换，汇总成「部分成功」结果。</summary>
-    private BatchPatchOutcome ExecuteOnUiThread(IReadOnlyList<TiaokeCommand> commands)
+    private BatchPatchOutcome ExecuteOnUiThread(IReadOnlyList<TiaokeCommand> commands, string source)
     {
         var applied = new List<string>();
         var failures = new List<string>();
@@ -542,7 +542,7 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
         TiaokeClarification? clarification = null;
         if (workCommands.Count > 0)
         {
-            var applyOutcome = _patcher.ApplyBatch(workCommands);
+            var applyOutcome = _patcher.ApplyBatch(workCommands, source, _currentSender);
             applied.AddRange(applyOutcome.Applied);
             failures.AddRange(applyOutcome.Failures);
             clarification = applyOutcome.Clarification;
@@ -702,7 +702,8 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
                     _capsule = new Views.ConfirmCapsuleWindow(
                         _settings.CapsuleX,
                         _settings.CapsuleY,
-                        SaveCapsulePosition);
+                        SaveCapsulePosition,
+                        () => _patcher.GetRecentPatches(5));
                     _capsule.Resolved += OnCapsuleResolved;
                     _capsule.Show();
                 }

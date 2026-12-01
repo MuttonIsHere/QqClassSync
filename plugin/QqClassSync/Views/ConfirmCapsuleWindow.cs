@@ -1,16 +1,19 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Shapes;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
+using QqClassSync.Models;
 using QqClassSync.Services;
 
 namespace QqClassSync.Views;
 
 /// <summary>
-/// 桌面悬浮胶囊：闲置时是一个半透明小圆点，有调课要确认时展开成小卡片。
+/// 桌面悬浮胶囊：闲置时是一个半透明小圆点，有调课要确认时展开成小卡片；
+/// 点击小圆点弹出「最近调课」历史面板（Popup），可复制老师原话。
 ///
 /// 设计约束：
 ///   - 无边框、置顶、透明背景、圆角；按住卡片可拖动，坐标由调用方持久化；
@@ -23,6 +26,7 @@ public sealed class ConfirmCapsuleWindow : Window
     private const double CollapsedSize = 46;
     private const double ExpandedWidth = 340;
     private const double CapsuleMinHeight = 104;
+    private const double HistoryWidth = 300;
 
     private readonly Border _shell;
     private readonly Grid _idleRoot;
@@ -38,6 +42,11 @@ public sealed class ConfirmCapsuleWindow : Window
     private readonly DispatcherTimer _animTimer;
     private readonly DispatcherTimer _tickTimer;
     private readonly Action<double, double>? _onMoved;
+    private readonly Func<IReadOnlyList<LessonPatchRecord>>? _historyProvider;
+    private readonly Popup _historyPopup;
+    private readonly StackPanel _historyList;
+    private PixelPoint _pressPosition;
+    private DateTime _lastHistoryToggleUtc = DateTime.MinValue;
 
     private ConfirmationRequest? _request;
     private bool _expanded;
@@ -53,9 +62,14 @@ public sealed class ConfirmCapsuleWindow : Window
     /// <summary>用户做出选择时触发；取消/超时传入 Confirmed=false。</summary>
     public event Action<CapsuleChoice>? Resolved;
 
-    public ConfirmCapsuleWindow(double savedX = -1, double savedY = -1, Action<double, double>? onMoved = null)
+    public ConfirmCapsuleWindow(
+        double savedX = -1,
+        double savedY = -1,
+        Action<double, double>? onMoved = null,
+        Func<IReadOnlyList<LessonPatchRecord>>? historyProvider = null)
     {
         _onMoved = onMoved;
+        _historyProvider = historyProvider;
 
         SystemDecorations = SystemDecorations.None;
         Topmost = true;
@@ -164,22 +178,56 @@ public sealed class ConfirmCapsuleWindow : Window
             Child = _cardContent
         };
 
+        _historyList = new StackPanel { Spacing = 6 };
+
+        var historyCard = new Border
+        {
+            Width = HistoryWidth,
+            MaxHeight = 360,
+            CornerRadius = new CornerRadius(12),
+            Background = new SolidColorBrush(Color.Parse("#FAFFFFFF")),
+            BorderBrush = new SolidColorBrush(Color.Parse("#FFE2E2E2")),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(12, 10, 12, 10),
+            BoxShadow = BoxShadows.Parse("0 4 16 0 #33000000"),
+            Child = new ScrollViewer
+            {
+                MaxHeight = 338,
+                Content = _historyList,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+            }
+        };
+
+        _historyPopup = new Popup
+        {
+            PlacementTarget = _idleRoot,
+            Placement = PlacementMode.Right,
+            IsLightDismissEnabled = true,
+            Child = historyCard
+        };
+
         _shell = new Border
         {
             CornerRadius = new CornerRadius(23),
             ClipToBounds = true,
             Background = Brushes.Transparent,
-            Child = new Panel { Children = { _idleRoot, _cardRoot } }
+            Child = new Panel { Children = { _idleRoot, _cardRoot, _historyPopup } }
         };
 
         Content = _shell;
 
-        // 拖动：按在非按钮区域即可拖；松开时回写坐标。
+        // 拖动：按在非按钮区域即可拖；松开时回写坐标。没移动就当作「点开历史」。
         _shell.PointerPressed += (_, e) =>
         {
             if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
             {
                 return;
+            }
+
+            _pressPosition = Position;
+            if (_historyPopup.IsOpen)
+            {
+                _historyPopup.Close();
             }
 
             try
@@ -191,7 +239,30 @@ public sealed class ConfirmCapsuleWindow : Window
                 // 某些窗口管理器不支持拖动，忽略即可。
             }
         };
-        _shell.PointerReleased += (_, _) => SavePosition();
+        _shell.PointerReleased += (_, _) =>
+        {
+            if (Position != _pressPosition)
+            {
+                SavePosition();
+                return;
+            }
+
+            if (!_expanded)
+            {
+                ToggleHistory();
+            }
+        };
+
+        // 兜底：某些平台拖动会吞掉 PointerReleased，Tapped 仍能拿到「单击」。
+        _idleRoot.Tapped += (_, e) =>
+        {
+            if (!_expanded)
+            {
+                ToggleHistory();
+            }
+
+            e.Handled = true;
+        };
 
         _animTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
         _animTimer.Tick += (_, _) => OnAnimationTick();
@@ -212,6 +283,11 @@ public sealed class ConfirmCapsuleWindow : Window
     /// <summary>展示一条新的确认请求（已展开则直接换内容）。</summary>
     public void Present(ConfirmationRequest request)
     {
+        if (_historyPopup.IsOpen)
+        {
+            _historyPopup.Close();
+        }
+
         _request = request;
         _resolved = false;
         BuildContent(request);
@@ -243,6 +319,150 @@ public sealed class ConfirmCapsuleWindow : Window
         _animTimer.Stop();
         Close();
     }
+
+    /// <summary>点小圆点：在圆点旁边弹出/收起「最近调课」历史面板。</summary>
+    private void ToggleHistory()
+    {
+        // PointerReleased 与 Tapped 可能同时到达，250ms 内只处理一次。
+        if ((DateTime.UtcNow - _lastHistoryToggleUtc).TotalMilliseconds < 250)
+        {
+            return;
+        }
+
+        _lastHistoryToggleUtc = DateTime.UtcNow;
+
+        if (_historyPopup.IsOpen)
+        {
+            _historyPopup.Close();
+            return;
+        }
+
+        if (_historyProvider is null)
+        {
+            return;
+        }
+
+        BuildHistory();
+
+        // 靠近屏幕右边缘时往左弹，避免卡片跑到屏幕外。
+        var screen = Screens.Primary;
+        var dotX = Position.X + CollapsedSize / 2.0;
+        _historyPopup.Placement = screen is not null
+                                  && dotX > screen.WorkingArea.X + screen.WorkingArea.Width * 0.6
+            ? PlacementMode.Left
+            : PlacementMode.Right;
+        _historyPopup.Open();
+    }
+
+    private void BuildHistory()
+    {
+        _historyList.Children.Clear();
+        var records = _historyProvider?.Invoke() ?? Array.Empty<LessonPatchRecord>();
+        var today = DateTime.Today;
+
+        _historyList.Children.Add(new TextBlock
+        {
+            Text = "最近调课",
+            FontSize = 12,
+            FontWeight = FontWeight.SemiBold,
+            Foreground = new SolidColorBrush(Color.Parse("#FF1A1A1A")),
+            Margin = new Thickness(0, 0, 0, 2)
+        });
+
+        if (records.Count == 0)
+        {
+            _historyList.Children.Add(new TextBlock
+            {
+                Text = "还没有调课记录",
+                FontSize = 12,
+                Foreground = new SolidColorBrush(Color.Parse("#FF777777"))
+            });
+            return;
+        }
+
+        foreach (var record in records.Take(5))
+        {
+            _historyList.Children.Add(BuildHistoryItem(record, today));
+        }
+    }
+
+    private Control BuildHistoryItem(LessonPatchRecord record, DateTime today)
+    {
+        var panel = new StackPanel { Spacing = 3 };
+
+        panel.Children.Add(new TextBlock
+        {
+            Text = $"[{DayLabel(record.Date, today)} {record.CreatedAt:HH:mm}] 来源: {PlatformLabel(record.SourcePlatform)}",
+            FontSize = 11,
+            Foreground = new SolidColorBrush(Color.Parse("#FF777777"))
+        });
+
+        var sender = string.IsNullOrWhiteSpace(record.Sender) ? "老师" : record.Sender.Trim();
+        var raw = string.IsNullOrWhiteSpace(record.RawMessage) ? "（无原话）" : record.RawMessage.Trim();
+
+        var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        row.Children.Add(new TextBlock
+        {
+            Text = $"{sender}: {Truncate(raw, 38)}",
+            FontSize = 12,
+            Foreground = new SolidColorBrush(Color.Parse("#FF2A2A2A")),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+
+        if (!string.IsNullOrWhiteSpace(record.RawMessage))
+        {
+            var copy = new Button
+            {
+                Content = "复制",
+                FontSize = 11,
+                Height = 22,
+                Padding = new Thickness(8, 0, 8, 0),
+                CornerRadius = new CornerRadius(6),
+                Background = new SolidColorBrush(Color.Parse("#FFF0F0F0")),
+                Margin = new Thickness(6, 0, 0, 0)
+            };
+            copy.Click += async (_, _) =>
+            {
+                var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
+                if (clipboard is not null)
+                {
+                    await clipboard.SetTextAsync(record.RawMessage);
+                }
+            };
+            Grid.SetColumn(copy, 1);
+            row.Children.Add(copy);
+        }
+
+        panel.Children.Add(row);
+        panel.Children.Add(new TextBlock
+        {
+            Text = $"执行: 第{record.Lesson}节{record.OriginalSubjectName}改{record.NewSubjectName}（已生效）",
+            FontSize = 12,
+            Foreground = new SolidColorBrush(Color.Parse("#FF0F6CBD"))
+        });
+        panel.Children.Add(new Border
+        {
+            Height = 1,
+            Background = new SolidColorBrush(Color.Parse("#FFEDEDED")),
+            Margin = new Thickness(0, 5, 0, 3)
+        });
+
+        return panel;
+    }
+
+    private static string DayLabel(DateTime date, DateTime today) =>
+        date.Date == today ? "今天"
+        : date.Date == today.AddDays(-1) ? "昨天"
+        : date.ToString("M月d日");
+
+    private static string PlatformLabel(string? platform) =>
+        string.IsNullOrWhiteSpace(platform) ? "未知"
+        : platform.Contains("QQ", StringComparison.OrdinalIgnoreCase) ? "QQ群"
+        : platform;
+
+    private static string Truncate(string text, int max) =>
+        text.Length <= max ? text : text[..max] + "…";
 
     private void BuildContent(ConfirmationRequest request)
     {

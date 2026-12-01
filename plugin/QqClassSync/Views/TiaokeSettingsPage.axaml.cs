@@ -235,7 +235,7 @@ public partial class TiaokeSettingsPage : SettingsPageBase
             {
                 _settings.CapsuleX = x;
                 _settings.CapsuleY = y;
-            });
+            }, () => Array.Empty<LessonPatchRecord>());
             window.Resolved += _ => { };
             window.Show();
             window.Present(request);

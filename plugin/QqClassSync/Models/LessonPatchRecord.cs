@@ -11,6 +11,9 @@ namespace QqClassSync.Models;
 /// <param name="NewSubjectId">改动后的科目 GUID。</param>
 /// <param name="NewSubjectName">改动后的科目名（仅用于提示）。</param>
 /// <param name="CreatedAt">记录时间。</param>
+/// <param name="SourcePlatform">来源平台（QQ / 小橙看班）；旧日志没有该字段时为空。</param>
+/// <param name="RawMessage">老师原话，用于胶囊历史里溯源与一键复制。</param>
+/// <param name="Sender">发送人（QQ 通知的第一行）；取不到时为空。</param>
 public sealed record LessonPatchRecord(
     DateTime Date,
     int Lesson,
@@ -18,7 +21,10 @@ public sealed record LessonPatchRecord(
     string OriginalSubjectName,
     Guid NewSubjectId,
     string NewSubjectName,
-    DateTime CreatedAt)
+    DateTime CreatedAt,
+    string SourcePlatform = "",
+    string RawMessage = "",
+    string Sender = "")
 {
     public override string ToString() =>
         $"{Date:yyyy-MM-dd} 第{Lesson}节 {OriginalSubjectName}→{NewSubjectName}";

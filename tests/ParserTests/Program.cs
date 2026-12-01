@@ -87,6 +87,10 @@ internal static class Program
         _failed += RelativeDateTests.Run();
 
         Console.WriteLine();
+        Console.WriteLine("=== 调课历史与溯源 ===");
+        _failed += HistoryTests.Run();
+
+        Console.WriteLine();
         Console.WriteLine("=== AI HTTP 调用（本地假服务器） ===");
         _failed += AiHttpIntegrationTests.Run();
 

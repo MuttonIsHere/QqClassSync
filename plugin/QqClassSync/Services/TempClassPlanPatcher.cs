@@ -33,14 +33,34 @@ public sealed class TempClassPlanPatcher(
     /// </summary>
     private readonly object _sync = new();
 
+    // 当前这批补丁的来源信息（来源平台 / 发送人），由 ApplyBatch 设置，供日志记录使用。
+    private string _patchSource = string.Empty;
+    private string _patchSender = string.Empty;
+
     /// <summary>批量执行调课（Apply / Swap）。返回成功项与失败项，支持「部分成功」。</summary>
-    public BatchPatchOutcome ApplyBatch(IReadOnlyList<TiaokeCommand> commands)
+    public BatchPatchOutcome ApplyBatch(
+        IReadOnlyList<TiaokeCommand> commands,
+        string sourcePlatform = "",
+        string sender = "")
     {
         lock (_sync)
         {
-            return ApplyBatchCore(commands);
+            _patchSource = sourcePlatform;
+            _patchSender = sender;
+            try
+            {
+                return ApplyBatchCore(commands);
+            }
+            finally
+            {
+                _patchSource = string.Empty;
+                _patchSender = string.Empty;
+            }
         }
     }
+
+    /// <summary>最近 N 条调课记录（胶囊历史面板用）。</summary>
+    public IReadOnlyList<LessonPatchRecord> GetRecentPatches(int count = 5) => journal.Recent(count);
 
     private BatchPatchOutcome ApplyBatchCore(IReadOnlyList<TiaokeCommand> commands)
     {
@@ -586,7 +606,10 @@ public sealed class TempClassPlanPatcher(
             beforeName,
             prepared.TargetSubjectId,
             prepared.TargetSubjectName,
-            DateTime.Now));
+            DateTime.Now,
+            _patchSource,
+            command.RawText,
+            _patchSender));
 
         classInfo.SubjectId = prepared.TargetSubjectId;
         classInfo.IsChangedClass = true;
@@ -631,8 +654,8 @@ public sealed class TempClassPlanPatcher(
         var nameB = profile.Subjects.TryGetValue(subjectB, out var sb) ? sb.Name : "(空)";
         var today = timeService.GetCurrentLocalDateTime().Date;
 
-        journal.Add(new LessonPatchRecord(today, indexA + 1, subjectA, nameA, subjectB, nameB, DateTime.Now));
-        journal.Add(new LessonPatchRecord(today, indexB + 1, subjectB, nameB, subjectA, nameA, DateTime.Now));
+        journal.Add(new LessonPatchRecord(today, indexA + 1, subjectA, nameA, subjectB, nameB, DateTime.Now, _patchSource, command.RawText, _patchSender));
+        journal.Add(new LessonPatchRecord(today, indexB + 1, subjectB, nameB, subjectA, nameA, DateTime.Now, _patchSource, command.RawText, _patchSender));
 
         classA.SubjectId = subjectB;
         classB.SubjectId = subjectA;
