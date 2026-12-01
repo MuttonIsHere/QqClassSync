@@ -56,27 +56,29 @@ public static class CommandValidator
         var swaps = commands.Where(c => c.Kind == TiaokeCommandKind.Swap).ToList();
 
         // 1) 同一节被改成不同科目 → 无法判断哪个才是老师的意图。
-        foreach (var group in applies.GroupBy(c => c.Lesson).Where(g => g.Count() > 1))
+        //    前置行没有节次（Lesson 恒为 0），用 0 作为分组键单独比较。
+        foreach (var group in applies.GroupBy(c => c.IsPreClass ? 0 : c.Lesson).Where(g => g.Count() > 1))
         {
             var targets = group
                 .Select(c => c.ToSubject?.Trim() ?? string.Empty)
                 .Where(t => t.Length > 0)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
+            var position = group.Key == 0 ? PreClassShift.DisplayName : $"第{group.Key}节";
 
             if (targets.Count > 1)
             {
                 issues.Add(new CommandIssue(
                     CommandIssueLevel.Block,
                     group.Key,
-                    $"第{group.Key}节在同一条消息里被改成多个科目（{string.Join("、", targets)}），无法判断以哪个为准"));
+                    $"{position}在同一条消息里被改成多个科目（{string.Join("、", targets)}），无法判断以哪个为准"));
             }
             else if (targets.Count == 1)
             {
                 issues.Add(new CommandIssue(
                     CommandIssueLevel.Warning,
                     group.Key,
-                    $"第{group.Key}节出现了重复指令，已合并为一条"));
+                    $"{position}出现了重复指令，已合并为一条"));
             }
         }
 
@@ -85,10 +87,11 @@ public static class CommandValidator
         {
             if (string.IsNullOrWhiteSpace(apply.ToSubject))
             {
-                issues.Add(new CommandIssue(CommandIssueLevel.Block, apply.Lesson, $"第{apply.Lesson}节没有目标科目"));
+                issues.Add(new CommandIssue(CommandIssueLevel.Block, apply.Lesson, $"{apply.LessonLabel}没有目标科目"));
             }
 
-            if (apply.Lesson < 1 || apply.Lesson > plan.LessonCount)
+            // 前置行不参与「第 N 节」范围校验，由执行层确认当天第 1 行确实存在。
+            if (!apply.IsPreClass && (apply.Lesson < 1 || apply.Lesson > plan.LessonCount))
             {
                 issues.Add(new CommandIssue(
                     CommandIssueLevel.Block,

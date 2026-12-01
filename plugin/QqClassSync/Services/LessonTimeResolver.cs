@@ -25,7 +25,7 @@ public sealed record LessonTimeResult(bool Success, int Lesson, string Reason)
 /// 把「下午第二节」这类带时段的说法，换算成当天课表里的真实节次。
 ///
 /// 为什么要做：ClassIsland 的节次是「全天第 N 节」，而老师习惯说「下午第二节」。
-/// 直接当第 2 节会改错课；这里按当天时间表 12:00 / 14:00 / 18:00 分界换算，
+/// 直接当第 2 节会改错课；这里按当天时间表 12:00 / 13:00 / 18:00 分界换算，
 /// 换算不出来就明确失败，绝不退回「第 N 节」硬猜。
 ///
 /// 纯函数、无宿主依赖，便于单测。
@@ -34,7 +34,7 @@ public static class LessonTimeResolver
 {
     private static readonly TimeSpan NoonStart = TimeSpan.FromHours(12);
     private static readonly TimeSpan AfternoonEnd = TimeSpan.FromHours(18);
-    private static readonly TimeSpan NoonEnd = TimeSpan.FromHours(14);
+    private static readonly TimeSpan NoonEnd = TimeSpan.FromHours(13);
 
     /// <summary>从文本里识别时段词。</summary>
     public static bool TryParseDayPart(string? text, out DayPart part)
@@ -125,7 +125,7 @@ public static class LessonTimeResolver
     {
         DayPart.Morning => start < NoonStart,
         DayPart.Noon => start >= NoonStart && start < NoonEnd,
-        DayPart.Afternoon => start >= NoonStart && start < AfternoonEnd,
+        DayPart.Afternoon => start >= NoonEnd && start < AfternoonEnd,
         DayPart.Evening => start >= AfternoonEnd,
         _ => true
     };

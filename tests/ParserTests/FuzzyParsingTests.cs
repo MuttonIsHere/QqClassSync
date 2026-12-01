@@ -124,7 +124,7 @@ internal static class FuzzyParsingTests
         failed += Check(LessonTimeResolver.Resolve(2, "上午", slots) is { Success: true, Lesson: 2 }, "上午第2节 → 全天第2节");
         failed += Check(LessonTimeResolver.Resolve(3, "", slots) is { Success: true, Lesson: 3 }, "无时段时保持原节次");
         failed += Check(!LessonTimeResolver.Resolve(5, "下午", slots).Success, "下午没有第5节时应失败");
-        failed += Check(LessonTimeResolver.Resolve(1, "中午", slots) is { Success: true, Lesson: 5 }, "中午第1节 → 全天第5节（13:30 属中午时段）");
+        failed += Check(!LessonTimeResolver.Resolve(1, "中午", slots).Success, "中午没有课时应失败（13:30 已算下午）");
         failed += Check(!LessonTimeResolver.Resolve(2, "下午", Array.Empty<LessonSlot>()).Success, "没有时间表时应失败");
 
         return failed;
@@ -191,16 +191,17 @@ internal static class FuzzyParsingTests
         Console.WriteLine("-- AI 返回扩展字段 --");
 
         var list = AiResponseParser.TryParseList(
-            "[{\"Period\":\"下午第二节\",\"Subject\":\"语交\",\"Confidence\":0.6,\"Ambiguity\":\"疑似错别字\"}]",
+            "[{\"Period\":\"下午第二节\",\"Subject\":\"语交\",\"OriginalSubject\":\"语文\",\"Confidence\":0.6,\"Ambiguity\":\"疑似错别字\"}]",
             out _);
         failed += Check(
             list is { Count: 1 }
-            && list[0].Lesson == 2
+            && list[0].Lesson == 0
+            && list[0].TargetTime == "下午"
             && list[0].NewSubject == "语交"
             && list[0].LessonText.Contains("下午")
             && Math.Abs(list[0].Confidence - 0.6) < 0.001
             && list[0].Ambiguity == "疑似错别字",
-            "字段别名 + 置信度 + 歧义说明");
+            "字段别名 + 模糊时间 + 置信度 + 歧义说明");
 
         list = AiResponseParser.TryParseList("[{\"Lesson\":3,\"To\":\"数学\"}]", out _);
         failed += Check(list is { Count: 1 } && list[0].NewSubject == "数学", "To 作为 NewSubject 别名");
@@ -208,8 +209,12 @@ internal static class FuzzyParsingTests
         list = AiResponseParser.TryParseList("[{\"Lesson\":3,\"NewSubject\":\"数学\",\"Confidence\":\"0.9\"}]", out _);
         failed += Check(list is { Count: 1 } && Math.Abs(list[0].Confidence - 0.9) < 0.001, "字符串置信度");
 
-        list = AiResponseParser.TryParseList("[{\"LessonText\":\"下午第二节\",\"NewSubject\":\"数学\"}]", out _);
-        failed += Check(list is { Count: 1 } && list[0].Lesson == 2, "只有 LessonText 时提取节次");
+        list = AiResponseParser.TryParseList(
+            "[{\"LessonText\":\"下午第二节\",\"OriginalSubject\":\"语文\",\"NewSubject\":\"数学\"}]",
+            out _);
+        failed += Check(
+            list is { Count: 1 } && list[0].Lesson == 0 && list[0].TargetTime == "下午",
+            "只有「下午第二节」时保留模糊时间，不硬当成第 2 节");
 
         list = AiResponseParser.TryParseList("[{\"Lesson\":3,\"NewSubject\":\"数学\",\"Confidence\":9}]", out _);
         failed += Check(list is { Count: 1 } && Math.Abs(list[0].Confidence - 1) < 0.001, "置信度夹到 0~1");
@@ -217,18 +222,43 @@ internal static class FuzzyParsingTests
         list = AiResponseParser.TryParseList("[{\"Lesson\":3,\"NewSubject\":\"数学\"}]", out _);
         failed += Check(list is { Count: 1 } && Math.Abs(list[0].Confidence - 1) < 0.001, "缺省置信度为 1");
 
-        list = AiResponseParser.TryParseList("[{\"Lesson\":0,\"LessonText\":\"下午第二节\",\"NewSubject\":\"数学\"}]", out _);
-        failed += Check(list is { Count: 1 } && list[0].Lesson == 2, "Lesson=0 时从 LessonText 兜底取节次");
+        list = AiResponseParser.TryParseList(
+            "[{\"Lesson\":0,\"LessonText\":\"下午第二节\",\"OriginalSubject\":\"语文\",\"NewSubject\":\"数学\"}]",
+            out _);
+        failed += Check(
+            list is { Count: 1 } && list[0].Lesson == 0 && list[0].TargetTime == "下午",
+            "Lesson=0 时保留 LessonText/时段线索，交给本地反查");
 
-        list = AiResponseParser.TryParseList("[{\"Lesson\":\"下午第二节\",\"NewSubject\":\"数学\"}]", out _);
+        list = AiResponseParser.TryParseList(
+            "[{\"Lesson\":\"下午第二节\",\"OriginalSubject\":\"语文\",\"NewSubject\":\"数学\"}]",
+            out _);
         failed += Check(
             list is { Count: 1 }
-            && list[0].Lesson == 2
+            && list[0].Lesson == 0
+            && list[0].TargetTime == "下午"
             && list[0].LessonText.Contains("下午"),
-            "Lesson 字段写整句时也能取节次并保留时段");
+            "Lesson 字段写整句时保留时段线索");
 
-        list = AiResponseParser.TryParseList("[{\"LessonText\":\"14:30\",\"NewSubject\":\"数学\"}]", out _);
-        failed += Check(list is null, "「14:30」不应被当成第 14 节");
+        list = AiResponseParser.TryParseList(
+            "[{\"LessonText\":\"14:30\",\"OriginalSubject\":\"语文\",\"NewSubject\":\"数学\"}]",
+            out _);
+        failed += Check(
+            list is { Count: 1 } && list[0].Lesson == 0 && list[0].TargetTime == "",
+            "「14:30」不应被当成第 14 节，也不应产生时段");
+
+        list = AiResponseParser.TryParseList(
+            "[{\"Lesson\":0,\"TargetTime\":\"下午\",\"OriginalSubject\":\"体育\",\"NewSubject\":\"英语\",\"OriginalTeacher\":\"体育老师\"}]",
+            out _);
+        failed += Check(
+            list is { Count: 1 }
+            && list[0].Lesson == 0
+            && list[0].TargetTime == "下午"
+            && list[0].OriginalTeacher == "体育老师"
+            && list[0].OriginalSubject == "体育",
+            "无节次时保留 TargetTime/OriginalTeacher 线索");
+
+        list = AiResponseParser.TryParseList("[{\"Lesson\":0,\"NewSubject\":\"英语\"}]", out _);
+        failed += Check(list is null, "只有目标科目、没有任何原科目线索 → 拒绝，不瞎猜");
 
         return failed;
     }
@@ -255,6 +285,32 @@ internal static class FuzzyParsingTests
 
         var swap = parser.Parse("群聊 李老师：#调课 上午第3节和下午第5节互换", "#调课");
         failed += Check(!swap.Success && swap.Reason.Contains("互换暂不支持"), "带时段的互换应明确拒绝");
+
+        var subjectOnly = parser.Parse("群聊 李老师：#调课 体育课改英语", "#调课");
+        failed += Check(
+            subjectOnly.Success
+            && subjectOnly.Commands.Count == 1
+            && subjectOnly.Commands[0].Lesson == 0
+            && subjectOnly.Commands[0].FromSubject.Contains("体育")
+            && subjectOnly.Commands[0].ToSubject == "英语",
+            "「体育课改英语」保留科目线索，节次交给本地反查");
+
+        var subjectOnlyToday = parser.Parse("群聊 李老师：#调课 今天体育课改成英语", "#调课");
+        failed += Check(
+            subjectOnlyToday.Success
+            && subjectOnlyToday.Commands[0].Lesson == 0
+            && !subjectOnlyToday.Commands[0].FromSubject.Contains("今天"),
+            "「今天体育课改成英语」去掉日期前缀");
+
+        var subjectOnlyAfternoon = parser.Parse("群聊 李老师：#调课 下午体育改英语", "#调课");
+        failed += Check(
+            subjectOnlyAfternoon.Success
+            && subjectOnlyAfternoon.Commands[0].TargetTime == "下午"
+            && subjectOnlyAfternoon.Commands[0].FromSubject == "体育",
+            "「下午体育改英语」保留时段、剥掉时段前缀");
+
+        var chatter = parser.Parse("今天作业改成这样", "#调课");
+        failed += Check(!chatter.Success, "没有关键词的闲聊不应被纯文本规则命中");
 
         return failed;
     }

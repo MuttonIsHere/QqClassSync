@@ -7,6 +7,7 @@ using ClassIsland.Core.Abstractions.Controls;
 using ClassIsland.Core.Attributes;
 using ClassIsland.Shared;
 using FluentAvalonia.UI.Controls;
+using QqClassSync.Models;
 using QqClassSync.Services;
 
 namespace QqClassSync.Views;
@@ -208,8 +209,34 @@ public partial class TiaokeSettingsPage : SettingsPageBase
         base.OnDetachedFromVisualTree(e);
     }
 
-    private void OnUndoClick(object? sender, RoutedEventArgs e)
+    /// <summary>
+    /// 预览大屏选择框（只渲染同样的窗口，不执行任何调课）。
+    /// 管理员可以在正式使用前确认按钮大小、字号、倒计时是否正常。
+    /// </summary>
+    private void OnPreviewPickClick(object? sender, RoutedEventArgs e)
     {
+        try
+        {
+            var request = new TiaokeClarification(
+                "英语",
+                [
+                    new LessonCandidate(1, "英语", "上午第1节"),
+                    new LessonCandidate(2, "英语", "上午第2节")
+                ],
+                Array.Empty<TiaokeCommand>(),
+                -1);
+
+            var window = new ManualPickWindow(request, "预览（不会改课表）", DateTime.Now.AddMinutes(10), _ => { });
+            window.Show();
+            window.Activate();
+        }
+        catch (Exception ex)
+        {
+            UndoStatusText.Text = "预览失败：" + ex.GetType().Name;
+        }
+    }
+
+    private void OnUndoClick(object? sender, RoutedEventArgs e)    {
         try
         {
             var patcher = IAppHost.GetService<TempClassPlanPatcher>();

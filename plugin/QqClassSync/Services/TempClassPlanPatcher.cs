@@ -23,6 +23,7 @@ public sealed class TempClassPlanPatcher(
     ILessonsService lessonsService,
     IExactTimeService timeService,
     LessonUndoJournal journal,
+    TiaokeSettings settings,
     ILogger<TempClassPlanPatcher> logger)
 {
     /// <summary>
@@ -66,8 +67,35 @@ public sealed class TempClassPlanPatcher(
         // 1) 时段换算 + 科目落点：都基于「源课表」做，临时层是它的副本，结果一致。
         //    先算清楚每条指令要落到哪个科目，再决定要不要建临时层，
         //    避免「科目写错 → 建了个空临时层 → 大屏一直挂着（临时层）却什么都没改」。
+        //    前置偏移（Pre-class shift）在这里统一生效：内部一律用「老师说的第 N 节」，
+        //    只在最终写档案时换算成课表行，撤销/提示/日志都还是老师能看懂的说法。
+        var offset = PreClassShift.ResolveOffset(settings.PreClassOffsetEnabled);
+        var preClassLabel = settings.PreClassLabel;
         var candidates = BuildCandidates(profile);
-        var prepared = PrepareCommands(profile, plan, workItems, candidates, failures);
+        var slots = BuildSlots(plan, offset);
+        var timetable = BuildTimetable(profile, plan, slots, offset);
+
+        // 指向前置占位行的指令先归一化：它们不参与「第 N 节」反查，直接落到课表第 1 行。
+        var targeted = ApplyPreClassTargeting(workItems, offset, preClassLabel);
+
+        // 没有具体节次的指令：用 TargetTime / 原科目 / 任课老师去当天课表反查；
+        // 多个候选就返回反问，不能猜。
+        var resolvedWorkItems = ResolveMissingLessons(
+            targeted,
+            timetable,
+            candidates,
+            failures,
+            out var clarification);
+        if (clarification is not null)
+        {
+            TiaokeLog.Info(logger,
+                "调课需要补充节次：{Subject}，候选 {Count} 个",
+                clarification.SubjectName,
+                clarification.Candidates.Count);
+            return new BatchPatchOutcome(applied, failures, clarification);
+        }
+
+        var prepared = PrepareCommands(profile, plan, resolvedWorkItems, candidates, offset, failures);
         if (prepared.Count == 0)
         {
             if (failures.Count == 0)
@@ -79,7 +107,7 @@ public sealed class TempClassPlanPatcher(
         }
 
         // 2) 冲突/越界校验：有任何阻断项就整批不执行，避免写坏课表。
-        var snapshot = BuildSnapshot(profile, plan);
+        var snapshot = BuildSnapshot(profile, plan, offset);
         var issues = CommandValidator.Validate(prepared.Select(p => p.Command).ToList(), snapshot);
         var blocks = issues.Where(i => i.Level == CommandIssueLevel.Block).ToList();
         if (blocks.Count > 0)
@@ -112,11 +140,11 @@ public sealed class TempClassPlanPatcher(
         {
             if (item.Command.Kind == TiaokeCommandKind.Swap)
             {
-                ApplySwap(profile, plan, item.Command, applied, failures);
+                ApplySwap(profile, plan, item.Command, offset, applied, failures);
             }
             else
             {
-                ApplySingle(profile, plan, item, applied, failures);
+                ApplySingle(profile, plan, item, offset, applied, failures);
             }
         }
 
@@ -137,6 +165,42 @@ public sealed class TempClassPlanPatcher(
         string MismatchNote);
 
     /// <summary>
+    /// 开启前置偏移且指令点名了占位行（如「早读改数学」）时，标记为前置行指令：
+    /// 节次清零、丢掉时段，直接落到课表第 1 行。
+    /// </summary>
+    private IReadOnlyList<TiaokeCommand> ApplyPreClassTargeting(
+        IReadOnlyList<TiaokeCommand> workItems,
+        int offset,
+        string preClassLabel)
+    {
+        if (offset <= 0)
+        {
+            return workItems;
+        }
+
+        var result = new List<TiaokeCommand>(workItems.Count);
+        foreach (var command in workItems)
+        {
+            if (PreClassShift.TargetsPreClass(command, preClassLabel))
+            {
+                result.Add(command with
+                {
+                    IsPreClass = true,
+                    Lesson = 0,
+                    DayPart = string.Empty,
+                    TargetTime = string.Empty
+                });
+                TiaokeLog.Info(logger, "识别到前置行「{Label}」调课：直接改课表第 1 行", preClassLabel);
+                continue;
+            }
+
+            result.Add(command);
+        }
+
+        return result;
+    }
+
+    /// <summary>
     /// 执行前的准备：时段换算、科目落点、去重。任何一条无法唯一确定就跳过并记失败，
     /// 不影响同一条消息里其他能确定的条目（部分成功）。
     /// </summary>
@@ -145,9 +209,10 @@ public sealed class TempClassPlanPatcher(
         ClassPlan plan,
         IReadOnlyList<TiaokeCommand> workItems,
         IReadOnlyList<SubjectCandidate> candidates,
+        int offset,
         List<string> failures)
     {
-        var slots = BuildSlots(plan);
+        var slots = BuildSlots(plan, offset);
         var prepared = new List<PreparedCommand>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
 
@@ -155,7 +220,7 @@ public sealed class TempClassPlanPatcher(
         {
             var command = original;
 
-            if (!string.IsNullOrWhiteSpace(command.DayPart))
+            if (command.Lesson > 0 && !string.IsNullOrWhiteSpace(command.DayPart))
             {
                 var resolved = LessonTimeResolver.Resolve(command.Lesson, command.DayPart, slots);
                 if (!resolved.Success)
@@ -223,7 +288,9 @@ public sealed class TempClassPlanPatcher(
             }
 
             var target = match.Match!;
-            var applyKey = $"A:{command.Lesson}:{target.Id}";
+            var applyKey = command.IsPreClass
+                ? $"P:{target.Id}"
+                : $"A:{command.Lesson}:{target.Id}";
             if (!seen.Add(applyKey))
             {
                 continue;
@@ -233,7 +300,7 @@ public sealed class TempClassPlanPatcher(
                 command,
                 target.Id,
                 target.Name,
-                BuildMismatchNote(profile, plan, command, candidates)));
+                BuildMismatchNote(profile, plan, command, candidates, offset)));
         }
 
         return prepared;
@@ -246,16 +313,18 @@ public sealed class TempClassPlanPatcher(
         Profile profile,
         ClassPlan plan,
         TiaokeCommand command,
-        IReadOnlyList<SubjectCandidate> candidates)
+        IReadOnlyList<SubjectCandidate> candidates,
+        int offset)
     {
+        var planIndex = command.IsPreClass ? 0 : PreClassShift.ToPlanIndex(command.Lesson, offset);
         if (string.IsNullOrWhiteSpace(command.FromSubject)
-            || command.Lesson < 1
-            || command.Lesson > plan.Classes.Count)
+            || planIndex < 0
+            || planIndex >= plan.Classes.Count)
         {
             return string.Empty;
         }
 
-        var classInfo = plan.Classes[command.Lesson - 1];
+        var classInfo = plan.Classes[planIndex];
         var fromMatch = SubjectMatcher.Resolve(command.FromSubject, candidates);
         if (!fromMatch.IsUnique || fromMatch.Match!.Id == classInfo.SubjectId)
         {
@@ -266,15 +335,18 @@ public sealed class TempClassPlanPatcher(
             ? subject.Name ?? "(空)"
             : "(空)";
         TiaokeLog.Warn(logger,
-            "第 {Lesson} 节原科目不符：指令写的是 {From}，课表实际是 {Actual}（准备改为 {To}）",
-            command.Lesson,
+            "{Lesson} 原科目不符：指令写的是 {From}，课表实际是 {Actual}（准备改为 {To}）",
+            command.LessonLabel,
             fromMatch.Match!.Name,
             actualName,
             command.ToSubject);
         return $"（注意：你说的是{fromMatch.Match!.Name}，课表实际是{actualName}）";
     }
 
-    private static IReadOnlyList<LessonSlot> BuildSlots(ClassPlan plan)
+    /// <summary>
+    /// 当天课表的时间点，节次按「老师说的第 N 节」编号（开启前置偏移时跳过第 1 行）。
+    /// </summary>
+    private static IReadOnlyList<LessonSlot> BuildSlots(ClassPlan plan, int offset)
     {
         var slots = new List<LessonSlot>();
         var layout = plan.TimeLayout;
@@ -288,26 +360,108 @@ public sealed class TempClassPlanPatcher(
             .OrderBy(item => item.StartTime)
             .ToList();
 
-        for (var i = 0; i < points.Count; i++)
+        for (var i = Math.Clamp(offset, 0, PreClassShift.MaxOffset); i < points.Count; i++)
         {
-            slots.Add(new LessonSlot(i + 1, points[i].StartTime, points[i].EndTime));
+            slots.Add(new LessonSlot(PreClassShift.ToLesson(i, offset), points[i].StartTime, points[i].EndTime));
         }
 
         return slots;
     }
 
-    private static PlanSnapshot BuildSnapshot(Profile profile, ClassPlan plan)
+    private static IReadOnlyList<TimetableLesson> BuildTimetable(
+        Profile profile,
+        ClassPlan plan,
+        IReadOnlyList<LessonSlot> slots,
+        int offset)
+    {
+        var lessons = new List<TimetableLesson>(plan.Classes.Count);
+        for (var i = Math.Clamp(offset, 0, PreClassShift.MaxOffset); i < plan.Classes.Count; i++)
+        {
+            var subjectId = plan.Classes[i].SubjectId;
+            var name = profile.Subjects.TryGetValue(subjectId, out var subject)
+                ? subject.Name ?? string.Empty
+                : string.Empty;
+            var slotIndex = i - Math.Clamp(offset, 0, PreClassShift.MaxOffset);
+            var start = slotIndex >= 0 && slotIndex < slots.Count ? slots[slotIndex].Start : (TimeSpan?)null;
+            lessons.Add(new TimetableLesson(PreClassShift.ToLesson(i, offset), subjectId, name, start));
+        }
+
+        return lessons;
+    }
+
+    /// <summary>
+    /// 没有 Lesson 的调课指令 → 用模糊时间/原科目/老师线索查当天课表。
+    /// 唯一命中就补上节次；多个候选返回反问请求；查不到记失败。
+    /// </summary>
+    private List<TiaokeCommand> ResolveMissingLessons(
+        IReadOnlyList<TiaokeCommand> workItems,
+        IReadOnlyList<TimetableLesson> timetable,
+        IReadOnlyList<SubjectCandidate> candidates,
+        List<string> failures,
+        out TiaokeClarification? clarification)
+    {
+        clarification = null;
+        var resolved = new List<TiaokeCommand>(workItems.Count);
+
+        for (var i = 0; i < workItems.Count; i++)
+        {
+            var command = workItems[i];
+            if (command.Kind != TiaokeCommandKind.Apply || command.Lesson > 0 || command.IsPreClass)
+            {
+                resolved.Add(command);
+                continue;
+            }
+
+            var result = LessonDisambiguator.Resolve(command, timetable, candidates);
+            if (result.Success)
+            {
+                TiaokeLog.Info(logger,
+                    "模糊时间反查：{From}→{To}（{Time}）锁定第 {Lesson} 节",
+                    command.FromSubject,
+                    command.ToSubject,
+                    string.IsNullOrWhiteSpace(command.TargetTime) ? "未提时间" : command.TargetTime,
+                    result.Lesson);
+                resolved.Add(command with
+                {
+                    Lesson = result.Lesson,
+                    DayPart = string.Empty
+                });
+                continue;
+            }
+
+            if (result.IsAmbiguous)
+            {
+                clarification = new TiaokeClarification(
+                    result.SubjectName,
+                    result.Candidates,
+                    workItems,
+                    i);
+                return resolved;
+            }
+
+            failures.Add($"{command.FromSubject}→{command.ToSubject}：{result.Reason}");
+            TiaokeLog.Warn(logger,
+                "无法推断节次：{From}→{To}（{Reason}）",
+                command.FromSubject,
+                command.ToSubject,
+                result.Reason);
+        }
+
+        return resolved;
+    }
+
+    private static PlanSnapshot BuildSnapshot(Profile profile, ClassPlan plan, int offset)
     {
         var lessons = new List<PlanLessonInfo>(plan.Classes.Count);
-        for (var i = 0; i < plan.Classes.Count; i++)
+        for (var i = Math.Clamp(offset, 0, PreClassShift.MaxOffset); i < plan.Classes.Count; i++)
         {
             var name = profile.Subjects.TryGetValue(plan.Classes[i].SubjectId, out var subject)
                 ? subject.Name ?? "(空)"
                 : "(空)";
-            lessons.Add(new PlanLessonInfo(i + 1, name));
+            lessons.Add(new PlanLessonInfo(PreClassShift.ToLesson(i, offset), name));
         }
 
-        return new PlanSnapshot(plan.Classes.Count, lessons);
+        return new PlanSnapshot(lessons.Count, lessons);
     }
 
     private static List<SubjectCandidate> BuildCandidates(Profile profile) =>
@@ -329,17 +483,21 @@ public sealed class TempClassPlanPatcher(
         Profile profile,
         ClassPlan plan,
         PreparedCommand prepared,
+        int offset,
         List<string> applied,
         List<string> failures)
     {
         var command = prepared.Command;
-        if (command.Lesson < 1 || command.Lesson > plan.Classes.Count)
+
+        // 前置行固定第 1 行；普通节次按偏移换算成课表行。
+        var planIndex = command.IsPreClass ? 0 : PreClassShift.ToPlanIndex(command.Lesson, offset);
+        if (planIndex < 0 || planIndex >= plan.Classes.Count)
         {
-            failures.Add($"第{command.Lesson}节超出今天课表范围（共 {plan.Classes.Count} 节）");
+            failures.Add($"{command.LessonLabel}超出今天课表范围（共 {PreClassShift.LogicalLessonCount(plan.Classes.Count, offset)} 节）");
             return;
         }
 
-        var classInfo = plan.Classes[command.Lesson - 1];
+        var classInfo = plan.Classes[planIndex];
         var beforeName = profile.Subjects.TryGetValue(classInfo.SubjectId, out var beforeSubject)
             ? beforeSubject.Name
             : "(空)";
@@ -350,9 +508,10 @@ public sealed class TempClassPlanPatcher(
             return;
         }
 
+        // 日志和撤销都按「课表行」记录（1 起），换开关不会让撤销找错行。
         journal.Add(new LessonPatchRecord(
             timeService.GetCurrentLocalDateTime().Date,
-            command.Lesson,
+            planIndex + 1,
             classInfo.SubjectId,
             beforeName,
             prepared.TargetSubjectId,
@@ -368,6 +527,7 @@ public sealed class TempClassPlanPatcher(
         Profile profile,
         ClassPlan plan,
         TiaokeCommand command,
+        int offset,
         List<string> applied,
         List<string> failures)
     {
@@ -379,14 +539,16 @@ public sealed class TempClassPlanPatcher(
             return;
         }
 
-        if (a < 1 || a > plan.Classes.Count || b < 1 || b > plan.Classes.Count)
+        var indexA = PreClassShift.ToPlanIndex(a, offset);
+        var indexB = PreClassShift.ToPlanIndex(b, offset);
+        if (indexA < 0 || indexA >= plan.Classes.Count || indexB < 0 || indexB >= plan.Classes.Count)
         {
-            failures.Add($"互换节次超出今天课表范围（第{a}节 / 第{b}节，共 {plan.Classes.Count} 节）");
+            failures.Add($"互换节次超出今天课表范围（第{a}节 / 第{b}节，共 {PreClassShift.LogicalLessonCount(plan.Classes.Count, offset)} 节）");
             return;
         }
 
-        var classA = plan.Classes[a - 1];
-        var classB = plan.Classes[b - 1];
+        var classA = plan.Classes[indexA];
+        var classB = plan.Classes[indexB];
         var subjectA = classA.SubjectId;
         var subjectB = classB.SubjectId;
         if (subjectA == subjectB)
@@ -399,8 +561,8 @@ public sealed class TempClassPlanPatcher(
         var nameB = profile.Subjects.TryGetValue(subjectB, out var sb) ? sb.Name : "(空)";
         var today = timeService.GetCurrentLocalDateTime().Date;
 
-        journal.Add(new LessonPatchRecord(today, a, subjectA, nameA, subjectB, nameB, DateTime.Now));
-        journal.Add(new LessonPatchRecord(today, b, subjectB, nameB, subjectA, nameA, DateTime.Now));
+        journal.Add(new LessonPatchRecord(today, indexA + 1, subjectA, nameA, subjectB, nameB, DateTime.Now));
+        journal.Add(new LessonPatchRecord(today, indexB + 1, subjectB, nameB, subjectA, nameA, DateTime.Now));
 
         classA.SubjectId = subjectB;
         classB.SubjectId = subjectA;
@@ -457,15 +619,19 @@ public sealed class TempClassPlanPatcher(
             return new BatchPatchOutcome(applied, failures);
         }
 
+        var offset = PreClassShift.ResolveOffset(settings.PreClassOffsetEnabled);
         foreach (var lesson in lessons.Distinct().OrderBy(x => x))
         {
-            if (lesson < 1 || lesson > plan.Classes.Count)
+            var planIndex = PreClassShift.ToPlanIndex(lesson, offset);
+            if (planIndex < 0 || planIndex >= plan.Classes.Count)
             {
-                failures.Add($"第{lesson}节超出今天课表范围（共 {plan.Classes.Count} 节）");
+                failures.Add($"第{lesson}节超出今天课表范围（共 {PreClassShift.LogicalLessonCount(plan.Classes.Count, offset)} 节）");
                 continue;
             }
 
-            var record = journal.TakeLast(today, lesson);
+            // 日志按「课表行」存，撤销时把老师的节次换算成同一套行号再查。
+            var row = planIndex + 1;
+            var record = journal.TakeLast(today, row);
             var originalId = Guid.Empty;
             var originalName = string.Empty;
             if (record is not null)
@@ -473,13 +639,13 @@ public sealed class TempClassPlanPatcher(
                 originalId = record.OriginalSubjectId;
                 originalName = record.OriginalSubjectName;
             }
-            else if (!TryReadOriginalFromSource(profile, plan, lesson, out originalId, out originalName))
+            else if (!TryReadOriginalFromSource(profile, plan, planIndex, out originalId, out originalName))
             {
                 failures.Add($"第{lesson}节找不到原课表信息，无法撤销");
                 continue;
             }
 
-            var classInfo = plan.Classes[lesson - 1];
+            var classInfo = plan.Classes[planIndex];
             classInfo.SubjectId = originalId;
             classInfo.IsChangedClass = false;
             applied.Add($"第{lesson}节→{originalName}");
@@ -544,13 +710,18 @@ public sealed class TempClassPlanPatcher(
             ? $"（临时层{(patches > 0 ? $"，{patches} 处调课" : string.Empty)}）"
             : string.Empty;
 
-        return $"「{plan.Name}」共 {plan.Classes.Count} 节{suffix}";
+        var offset = PreClassShift.ResolveOffset(settings.PreClassOffsetEnabled);
+        var shiftNote = offset > 0
+            ? $"，已启用前置偏移：第 1 节对应课表第 2 行（占位行：{(string.IsNullOrWhiteSpace(settings.PreClassLabel) ? "未命名" : settings.PreClassLabel)}）"
+            : string.Empty;
+
+        return $"「{plan.Name}」共 {plan.Classes.Count} 行{shiftNote}{suffix}";
     }
 
     private static bool TryReadOriginalFromSource(
         Profile profile,
         ClassPlan overlayPlan,
-        int lesson,
+        int planIndex,
         out Guid subjectId,
         out string subjectName)
     {
@@ -559,12 +730,13 @@ public sealed class TempClassPlanPatcher(
 
         if (overlayPlan.OverlaySourceId is not { } sourceId
             || !profile.ClassPlans.TryGetValue(sourceId, out var sourcePlan)
-            || lesson > sourcePlan.Classes.Count)
+            || planIndex < 0
+            || planIndex >= sourcePlan.Classes.Count)
         {
             return false;
         }
 
-        subjectId = sourcePlan.Classes[lesson - 1].SubjectId;
+        subjectId = sourcePlan.Classes[planIndex].SubjectId;
         subjectName = profile.Subjects.TryGetValue(subjectId, out var subject) ? subject.Name : "(空)";
         return true;
     }

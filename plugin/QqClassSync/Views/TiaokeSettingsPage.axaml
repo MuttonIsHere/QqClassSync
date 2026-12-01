@@ -87,6 +87,56 @@
                 </controls:SettingsExpander.Footer>
             </controls:SettingsExpander>
 
+            <controls:SettingsExpander IconSource="{ci:FluentIconSource Glyph=&#xE7C4;}"
+                                       Header="多候选时大屏选择"
+                                       Description="同一科目有多节、无法自动判定时，在 ClassIsland 大屏弹出可点击的节次选择框；关闭则回退到 QQ 文字反问">
+                <controls:SettingsExpander.Footer>
+                    <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                        <Button Click="OnPreviewPickClick" ToolTip.Tip="只预览界面，不会修改课表">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <ci:FluentIcon Glyph="&#xE7B3;" />
+                                <TextBlock Text="预览" />
+                            </StackPanel>
+                        </Button>
+                        <ToggleSwitch IsChecked="{Binding ScreenPickEnabled, Mode=TwoWay}" />
+                    </StackPanel>
+                </controls:SettingsExpander.Footer>
+            </controls:SettingsExpander>
+
+            <!-- 课表结构 -->
+            <TextBlock FontSize="18"
+                       FontWeight="SemiBold"
+                       Foreground="{DynamicResource TextFillColorTertiaryBrush}"
+                       Margin="0,20,0,0">
+                课表结构
+            </TextBlock>
+
+            <controls:SettingsExpander IconSource="{ci:FluentIconSource Glyph=&#xE8A1;}"
+                                       Header="启用前置课程偏移 (Pre-class)"
+                                       Description="课表第 1 行是点名/早读这类占位行、真正的第 1 节从第 2 行开始时打开。默认关闭，关闭时「第 N 节」就是第 N 行">
+                <controls:SettingsExpander.Footer>
+                    <ToggleSwitch IsChecked="{Binding PreClassOffsetEnabled, Mode=TwoWay}" />
+                </controls:SettingsExpander.Footer>
+            </controls:SettingsExpander>
+
+            <controls:SettingsExpander IconSource="{ci:FluentIconSource Glyph=&#xE8AC;}"
+                                       Header="前置行名称"
+                                       Description="填课表里这一行的名称（各校叫法不同，由你决定）；填了以后「早读改数学」会直接改这一行。留空则只做节次偏移">
+                <controls:SettingsExpander.Footer>
+                    <TextBox Text="{Binding PreClassLabel, Mode=TwoWay}"
+                             Width="200"
+                             HorizontalAlignment="Right"
+                             Watermark="如 早读 / 自习" />
+                </controls:SettingsExpander.Footer>
+            </controls:SettingsExpander>
+
+            <TextBlock FontSize="12"
+                       Margin="4,0,0,12"
+                       TextWrapping="Wrap"
+                       Foreground="{DynamicResource TextFillColorTertiaryBrush}">
+                开启后：老师说「第1节」→ 改课表第 2 行；说「第1节和第2节互换」→ 换成第 2、3 行互换；撤销也按同一套映射。名称只在匹配指令时使用，不会上传到任何地方。
+            </TextBlock>
+
             <!-- AI 模糊解析 -->
             <TextBlock FontSize="18"
                        FontWeight="SemiBold"

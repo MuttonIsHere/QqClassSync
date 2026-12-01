@@ -39,7 +39,14 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
     private IReadOnlyList<TiaokeCommand>? _pendingCommands;
     private DateTime _pendingExpiresAt;
     private string _pendingSource = "QQ";
+    private PendingClarification? _pendingClarification;
+    private Views.ManualPickWindow? _manualPickWindow;
     private bool _aiUnconfiguredLogged;
+
+    private sealed record PendingClarification(
+        TiaokeClarification Request,
+        string Source,
+        DateTime ExpiresAt);
 
     /// <summary>其它插件（如「小橙看班联动」）转发进来的消息队列。</summary>
     private readonly ConcurrentQueue<(string Text, string Source)> _externalInbox = new();
@@ -223,6 +230,42 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
     /// <param name="source">来源标签（QQ / 小橙看班 / …），用于提醒里标注来源。</param>
     private async Task HandleTextAsync(string text, string source, CancellationToken cancellationToken)
     {
+        // 反问优先：老师回复「#确认 3」时，把候选节次填回原指令再执行。
+        if (_pendingClarification is { } pendingClarification)
+        {
+            if (DateTime.Now > pendingClarification.ExpiresAt)
+            {
+                _pendingClarification = null;
+                Show("需要确认节次", "这次调课反问已过期（超过 10 分钟），请重新发送");
+                return;
+            }
+
+            if (ClarificationReply.TryParse(text, out var chosenLesson))
+            {
+                var candidate = pendingClarification.Request.Candidates
+                    .FirstOrDefault(item => item.Lesson == chosenLesson);
+                if (candidate is null)
+                {
+                    Show("需要确认节次",
+                        $"没有第{chosenLesson}节这个候选。{pendingClarification.Request.BuildQuestion()}");
+                    return;
+                }
+
+                _pendingClarification = null;
+                CloseManualPick();
+                TiaokeLog.Info(_logger, "老师确认节次：第 {Lesson} 节", chosenLesson);
+                await ApplyClarificationAsync(pendingClarification.Request, chosenLesson, pendingClarification.Source);
+                return;
+            }
+
+            if (TiaokeParser.IsConfirmText(text))
+            {
+                // 只回「#确认」不够，必须带节次；把问题再抛一次。
+                Show("需要确认节次", pendingClarification.Request.BuildQuestion());
+                return;
+            }
+        }
+
         // 先处理「待确认 AI 调课」的操作词：#确认 应用、#放弃 取消。
         if (TiaokeParser.IsConfirmText(text))
         {
@@ -236,6 +279,13 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
             {
                 _pendingCommands = null;
                 Show("调课待确认", $"{Prefix(source)}已放弃待确认的 AI 调课");
+            }
+
+            if (_pendingClarification is not null)
+            {
+                _pendingClarification = null;
+                CloseManualPick();
+                Show("需要确认节次", $"{Prefix(source)}已取消这次调课");
             }
 
             return;
@@ -384,6 +434,25 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
             return false;
         }
 
+        if (outcome.Clarification is { } clarification)
+        {
+            _pendingClarification = new PendingClarification(
+                clarification,
+                source,
+                DateTime.Now.AddMinutes(10));
+
+            // 大屏人工介入：把候选节次做成按钮，屏幕前的同学点一下就改。
+            // 窗口和 QQ 的「#确认 N」两条路都保留，谁先响应谁生效。
+            if (_settings.ScreenPickEnabled && await TryShowManualPickAsync(clarification, source))
+            {
+                Show("调课待确认", $"{Prefix(source)}有 {clarification.Candidates.Count} 个候选节次，已在大屏弹出选择框（10 分钟内有效）");
+                return false;
+            }
+
+            Show("需要确认节次", $"{Prefix(source)}{clarification.BuildQuestion()}");
+            return false;
+        }
+
         var title = (outcome.AnyApplied, outcome.Failures.Count) switch
         {
             (true, 0) => "调课已执行",
@@ -412,14 +481,16 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
         }
 
         var workCommands = commands.Where(c => c.Kind != TiaokeCommandKind.Undo).ToList();
+        TiaokeClarification? clarification = null;
         if (workCommands.Count > 0)
         {
             var applyOutcome = _patcher.ApplyBatch(workCommands);
             applied.AddRange(applyOutcome.Applied);
             failures.AddRange(applyOutcome.Failures);
+            clarification = applyOutcome.Clarification;
         }
 
-        return new BatchPatchOutcome(applied, failures);
+        return new BatchPatchOutcome(applied, failures, clarification);
     }
 
     /// <summary>
@@ -441,9 +512,141 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
         }
 
         var applied = await ApplyCommandsAndNotifyAsync(commands, _pendingSource, cancellationToken);
+        if (_pendingClarification is not null)
+        {
+            // 已经转成「请补充节次」，旧的待确认列表不再保留，避免 #确认 重复执行。
+            _pendingCommands = null;
+            return;
+        }
+
         if (applied || _pendingCommands is null)
         {
             _pendingCommands = null;
+        }
+    }
+
+    /// <summary>
+    /// 把选定的节次填回原指令再执行。QQ 回复「#确认 N」和大屏点击共用这一条路径，
+    /// 保证两种介入方式的行为完全一致。
+    /// </summary>
+    private async Task ApplyClarificationAsync(TiaokeClarification request, int lesson, string source)
+    {
+        var commands = request.Commands.ToList();
+        var index = request.CommandIndex;
+        if (index >= 0 && index < commands.Count)
+        {
+            commands[index] = commands[index] with
+            {
+                Lesson = lesson,
+                TargetTime = string.Empty,
+                DayPart = string.Empty,
+                IsPreClass = false
+            };
+        }
+
+        await ApplyCommandsAndNotifyAsync(commands, source, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// 在大屏弹出可点击的节次选择框；成功返回 true，失败返回 false（调用方回退到文字反问）。
+    /// </summary>
+    private async Task<bool> TryShowManualPickAsync(TiaokeClarification request, string source)
+    {
+        try
+        {
+            return await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                CloseManualPickOnUiThread();
+                try
+                {
+                    var window = new Views.ManualPickWindow(
+                        request,
+                        source,
+                        DateTime.Now.AddMinutes(10),
+                        choice => OnManualPickResolved(request, source, choice));
+                    _manualPickWindow = window;
+                    window.Show();
+                    window.Activate();
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    TiaokeLog.Warn(_logger, ex, "大屏选择框无法显示，回退到文字反问");
+                    return false;
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            TiaokeLog.Warn(_logger, ex, "大屏选择框无法显示，回退到文字反问");
+            return false;
+        }
+    }
+
+    /// <summary>大屏窗口的回调：选中节次则执行，取消/超时则作废。</summary>
+    private void OnManualPickResolved(TiaokeClarification request, string source, LessonCandidate? choice)
+    {
+        _manualPickWindow = null;
+
+        if (_pendingClarification is not { } pending || !ReferenceEquals(pending.Request, request))
+        {
+            // 已经通过 QQ「#确认 N」处理过，忽略这次窗口回调。
+            return;
+        }
+
+        _pendingClarification = null;
+
+        if (choice is null)
+        {
+            TiaokeLog.Info(_logger, "大屏选择已取消或超时，本次调课未执行");
+            Show("调课待确认", $"{Prefix(source)}大屏选择已取消或超时，本次调课未执行");
+            return;
+        }
+
+        TiaokeLog.Info(_logger, "大屏选择节次：第 {Lesson} 节", choice.Lesson);
+        _ = ApplyClarificationAndReportAsync(request, choice.Lesson, source);
+    }
+
+    private async Task ApplyClarificationAndReportAsync(TiaokeClarification request, int lesson, string source)
+    {
+        try
+        {
+            await ApplyClarificationAsync(request, lesson, source);
+        }
+        catch (Exception ex)
+        {
+            TiaokeLog.Warn(_logger, ex, "大屏选择节次后执行失败");
+            Show("调课失败", $"{Prefix(source)}执行调课时出错（{ex.GetType().Name}），详情见 ClassIsland 日志");
+        }
+    }
+
+    private void CloseManualPick()
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            CloseManualPickOnUiThread();
+            return;
+        }
+
+        Dispatcher.UIThread.Post(CloseManualPickOnUiThread);
+    }
+
+    private void CloseManualPickOnUiThread()
+    {
+        var window = _manualPickWindow;
+        _manualPickWindow = null;
+        if (window is null)
+        {
+            return;
+        }
+
+        try
+        {
+            window.Close();
+        }
+        catch
+        {
+            // 窗口已经关掉或还没显示完成，忽略即可。
         }
     }
 

@@ -197,7 +197,22 @@ public static class AiResponseParser
             lesson = ExtractLeadingNumber(lessonText);
         }
 
-        if (lesson is < 1 or > 20)
+        var targetTime = TryGetAnyProperty(element, out var targetTimeElement, "TargetTime", "TimeHint", "VagueTime")
+            ? ReadString(targetTimeElement).Trim()
+            : string.Empty;
+
+        // 模型没单独给 TargetTime，但 LessonText 写了「下午」：补上，交给本地课表反查。
+        if (string.IsNullOrWhiteSpace(targetTime)
+            && LessonTimeResolver.TryParseDayPart(lessonText, out var inferredPart))
+        {
+            targetTime = LessonTimeResolver.ToText(inferredPart);
+        }
+
+        var originalTeacher = TryGetAnyProperty(element, out var teacherElement, "OriginalTeacher", "FromTeacher", "Teacher")
+            ? ReadString(teacherElement).Trim()
+            : string.Empty;
+
+        if (lesson is < 0 or > 20)
         {
             return null;
         }
@@ -216,14 +231,31 @@ public static class AiResponseParser
             ? ReadString(newElement).Trim()
             : string.Empty;
 
-        if (swapWith == 0 && string.IsNullOrWhiteSpace(newSubject))
+        var originalSubject = TryGetAnyProperty(element, out var originalElement, "OriginalSubject", "From", "OldSubject")
+            ? ReadString(originalElement).Trim()
+            : string.Empty;
+
+        // 互换必须有明确节次；调课允许 Lesson=0（靠 TargetTime / 原科目 / 老师线索本地反查），
+        // 但至少要有一个能定位原科目的线索，不能凭一个目标科目瞎猜。
+        if (swapWith > 0 && lesson < 1)
         {
             return null;
         }
 
-        var originalSubject = TryGetAnyProperty(element, out var originalElement, "OriginalSubject", "From", "OldSubject")
-            ? ReadString(originalElement).Trim()
-            : string.Empty;
+        if (swapWith == 0)
+        {
+            if (string.IsNullOrWhiteSpace(newSubject))
+            {
+                return null;
+            }
+
+            if (lesson < 1
+                && string.IsNullOrWhiteSpace(originalSubject)
+                && string.IsNullOrWhiteSpace(originalTeacher))
+            {
+                return null;
+            }
+        }
 
         // 置信度：缺省视为 1；模型偶尔给字符串（"0.8"），这里一并兼容并夹到 0~1。
         var confidence = 1.0;
@@ -237,7 +269,16 @@ public static class AiResponseParser
             ? ReadString(ambiguityElement).Trim()
             : string.Empty;
 
-        return new AiParseOutcome(lesson, originalSubject, newSubject, swapWith, confidence, ambiguity, lessonText);
+        return new AiParseOutcome(
+            lesson,
+            originalSubject,
+            newSubject,
+            swapWith,
+            confidence,
+            ambiguity,
+            lessonText,
+            targetTime,
+            originalTeacher);
     }
 
     /// <summary>从「下午第二节」这类文本里取第一个数字（中文/阿拉伯都支持）。</summary>
@@ -248,8 +289,14 @@ public static class AiResponseParser
             return 0;
         }
 
-        // 只认带「节」或带时段的说法；避免把「14:30」这类时间当成第 14 节。
-        if (!text.Contains('节') && !LessonTimeResolver.TryParseDayPart(text, out _))
+        // 带「上午/下午」的不要取数字：那是时段内的序号，不是全天节次。
+        if (LessonTimeResolver.TryParseDayPart(text, out _))
+        {
+            return 0;
+        }
+
+        // 只认带「节」的说法；避免把「14:30」这类时间当成第 14 节。
+        if (!text.Contains('节'))
         {
             return 0;
         }
@@ -342,4 +389,6 @@ public sealed record AiParseOutcome(
     int SwapWith = 0,
     double Confidence = 1,
     string Ambiguity = "",
-    string LessonText = "");
+    string LessonText = "",
+    string TargetTime = "",
+    string OriginalTeacher = "");

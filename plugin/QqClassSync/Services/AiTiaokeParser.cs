@@ -48,14 +48,18 @@ public sealed class AiTiaokeParser(TiaokeSettings settings, ILogger<AiTiaokePars
         只输出 JSON 数组，不要解释、不要 Markdown、不要代码块。没有调课意图就输出 []。
 
         每一项格式：
-        {"Lesson":3,"LessonText":"下午第二节","OriginalSubject":"语文","NewSubject":"数学","SwapWith":0,"Confidence":0.95,"Ambiguity":""}
+        {"Lesson":0,"TargetTime":"下午","LessonText":"下午","OriginalSubject":"体育","NewSubject":"英语","OriginalTeacher":"体育老师","SwapWith":0,"Confidence":0.9,"Ambiguity":""}
 
         字段说明：
-        - Lesson：全天第几节（1-20 的整数）。能确定才填；不确定就填 0。
-        - LessonText：原文里的时间说法，原样摘录（如「下午第二节」「今天第3节」）；没提就填空串。
+        - Lesson：全天第几节（0-20 的整数）。原文明确说「第3节」就填 3；说「下午第1节」就填该时段内的序号 1；
+          只说了「下午」但没说是第几节，填 0，**不要猜**。程序会拿课表去反查。
+        - TargetTime：原文里的模糊时间（上午/下午/中午/晚上/今天/明天…）；没有就空串。
+        - LessonText：原文里的时间说法，原样摘录（如「下午第1节」「今天第3节」）；没提就填空串。
         - OriginalSubject：原文提到的原科目；没提就填空串。
         - NewSubject：要换成的科目，必须用「本校科目表」里的正式名称。
           如果原文只提到老师（如「王老师」「数学老师」），能确定科目就填科目；只能确定老师时原样填「王老师」，不要猜。
+        - OriginalTeacher：原文提到的原任课老师（如「体育老师」「王老师」）；没有就空串。
+          即使 OriginalSubject 已经能确定，也可以把老师原话填进来，程序会用课表交叉验证。
         - SwapWith：互换时的对端节次；不是互换就填 0。
         - Confidence：0-1，你对这一项（科目 + 节次）的把握。
         - Ambiguity：存在多种理解或信息不足时，写一句简短原因；否则空串。
@@ -64,8 +68,11 @@ public sealed class AiTiaokeParser(TiaokeSettings settings, ILogger<AiTiaokePars
         1. 先做语义归一：简称、同义说法、同音/形近错别字、口语都要归一到科目表里的正式名称
            （如「语交」→语文、「道法」→道德与法治、「电脑」→信息技术、「英文」→英语）。
         2. 老师称呼：「数学老师」→数学；「班主任」这类无法确定科目的说法，降低 Confidence 并在 Ambiguity 说明。
-        3. 时间：「上午/下午/中午/晚上的第N节」要把 LessonText 原样保留，Lesson 按全天顺序估算；
-           拿不准时 Lesson 填 0，交给程序按当天时间表换算，不要硬猜全天节次。
+        3. 时间：
+           - 「第3节」→ Lesson=3；
+           - 「下午第1节」→ Lesson=1（时段内序号）+ TargetTime=下午 + LessonText 原样保留；
+           - 只说「下午」「上午」而没有第几节 → Lesson=0 + TargetTime，交给程序按当天课表反查；
+           - 拿不准就填 0，不要硬猜全天节次。
         4. 地点（操场、实验室、机房、教室等）不在课表模型里：忽略地点修饰，只输出科目变化；
            如果整句话只是要求换地点，输出 []。
         5. 一句话包含多节课时输出多个对象，最多 10 个。
@@ -75,10 +82,16 @@ public sealed class AiTiaokeParser(TiaokeSettings settings, ILogger<AiTiaokePars
 
         示例：
         输入：今天下午第1节和第2节都换成自习，另外第4节音乐改美术
-        输出：[{"Lesson":1,"LessonText":"下午第1节","OriginalSubject":"","NewSubject":"自习","SwapWith":0,"Confidence":0.95,"Ambiguity":""},{"Lesson":2,"LessonText":"下午第2节","OriginalSubject":"","NewSubject":"自习","SwapWith":0,"Confidence":0.95,"Ambiguity":""},{"Lesson":4,"LessonText":"第4节","OriginalSubject":"音乐","NewSubject":"美术","SwapWith":0,"Confidence":0.95,"Ambiguity":""}]
+        输出：[{"Lesson":1,"TargetTime":"下午","LessonText":"下午第1节","OriginalSubject":"","NewSubject":"自习","SwapWith":0,"Confidence":0.95,"Ambiguity":""},{"Lesson":2,"TargetTime":"下午","LessonText":"下午第2节","OriginalSubject":"","NewSubject":"自习","SwapWith":0,"Confidence":0.95,"Ambiguity":""},{"Lesson":4,"TargetTime":"","LessonText":"第4节","OriginalSubject":"音乐","NewSubject":"美术","SwapWith":0,"Confidence":0.95,"Ambiguity":""}]
+
+        输入：体育老师下午有事上不了了，体育课改成英语
+        输出：[{"Lesson":0,"TargetTime":"下午","LessonText":"下午","OriginalSubject":"体育","NewSubject":"英语","OriginalTeacher":"体育老师","SwapWith":0,"Confidence":0.9,"Ambiguity":""}]
+
+        输入：体育课改英语
+        输出：[{"Lesson":0,"TargetTime":"","LessonText":"","OriginalSubject":"体育","NewSubject":"英语","OriginalTeacher":"","SwapWith":0,"Confidence":0.9,"Ambiguity":""}]
 
         输入：第三节语交改成数雪吧，王老师来上
-        输出：[{"Lesson":3,"LessonText":"第三节","OriginalSubject":"语文","NewSubject":"数学","SwapWith":0,"Confidence":0.72,"Ambiguity":"原科目/新科目疑似错别字，已按语文→数学理解"}]
+        输出：[{"Lesson":3,"TargetTime":"","LessonText":"第三节","OriginalSubject":"语文","NewSubject":"数学","SwapWith":0,"Confidence":0.72,"Ambiguity":"原科目/新科目疑似错别字，已按语文→数学理解"}]
 
         输入：下午第三节换到实验室上
         输出：[]
@@ -193,6 +206,10 @@ public sealed class AiTiaokeParser(TiaokeSettings settings, ILogger<AiTiaokePars
                     dayPart = LessonTimeResolver.ToText(part);
                 }
 
+                var targetTime = string.IsNullOrWhiteSpace(outcome.TargetTime)
+                    ? dayPart
+                    : outcome.TargetTime.Trim();
+
                 if (outcome.Confidence < LowConfidenceThreshold)
                 {
                     confirmReasons.Add($"AI 置信度 {outcome.Confidence:0.00}");
@@ -205,7 +222,14 @@ public sealed class AiTiaokeParser(TiaokeSettings settings, ILogger<AiTiaokePars
 
                 commands.Add(outcome.SwapWith > 0
                     ? TiaokeCommand.Swap(outcome.Lesson, outcome.SwapWith, text)
-                    : TiaokeCommand.Apply(outcome.Lesson, outcome.OriginalSubject, outcome.NewSubject, text, dayPart));
+                    : TiaokeCommand.Apply(
+                        outcome.Lesson,
+                        outcome.OriginalSubject,
+                        outcome.NewSubject,
+                        text,
+                        dayPart,
+                        targetTime,
+                        outcome.OriginalTeacher));
             }
 
             if (commands.Count == 0)

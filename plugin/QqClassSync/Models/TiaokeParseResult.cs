@@ -23,6 +23,9 @@ public enum TiaokeCommandKind
 /// <param name="SwapWith">互换的对端节次（仅 Swap 有效）。</param>
 /// <param name="RawText">原始消息文本，用于提醒和排查。</param>
 /// <param name="DayPart">时段限定（上午/下午/中午/晚上，可为空）；执行前会换算成全天节次。</param>
+/// <param name="TargetTime">AI 提取的模糊时间（如「下午」「今天」）；没有具体节次时用于本地反查。</param>
+/// <param name="OriginalTeacher">AI 提取的原任课老师（如「体育老师」「王老师」）；用于反推科目。</param>
+/// <param name="IsPreClass">是否指向前置占位行（课表第 1 行，开启前置偏移时才有意义）。</param>
 public sealed record TiaokeCommand(
     TiaokeCommandKind Kind,
     int Lesson,
@@ -30,10 +33,21 @@ public sealed record TiaokeCommand(
     string ToSubject,
     int SwapWith = 0,
     string RawText = "",
-    string DayPart = "")
+    string DayPart = "",
+    string TargetTime = "",
+    string OriginalTeacher = "",
+    bool IsPreClass = false)
 {
-    public static TiaokeCommand Apply(int lesson, string from, string to, string raw, string dayPart = "") =>
-        new(TiaokeCommandKind.Apply, lesson, from, to, 0, raw, dayPart);
+    public static TiaokeCommand Apply(
+        int lesson,
+        string from,
+        string to,
+        string raw,
+        string dayPart = "",
+        string targetTime = "",
+        string originalTeacher = "",
+        bool isPreClass = false) =>
+        new(TiaokeCommandKind.Apply, lesson, from, to, 0, raw, dayPart, targetTime, originalTeacher, isPreClass);
 
     public static TiaokeCommand Swap(int a, int b, string raw) =>
         new(TiaokeCommandKind.Swap, a, string.Empty, string.Empty, b, raw);
@@ -41,9 +55,26 @@ public sealed record TiaokeCommand(
     public static TiaokeCommand Undo(int lesson, string raw) =>
         new(TiaokeCommandKind.Undo, lesson, string.Empty, string.Empty, 0, raw);
 
-    /// <summary>给老师看的节次写法：带时段时显示「下午第2节」，避免和全天节次混淆。</summary>
-    public string LessonLabel =>
-        string.IsNullOrWhiteSpace(DayPart) ? $"第{Lesson}节" : $"{DayPart}第{Lesson}节";
+    /// <summary>给老师看的节次写法：带时段时显示「下午第2节」，前置行显示「前置课程」。</summary>
+    public string LessonLabel
+    {
+        get
+        {
+            if (IsPreClass)
+            {
+                return "前置课程";
+            }
+
+            if (Lesson > 0)
+            {
+                return string.IsNullOrWhiteSpace(DayPart) ? $"第{Lesson}节" : $"{DayPart}第{Lesson}节";
+            }
+
+            return string.IsNullOrWhiteSpace(TargetTime)
+                ? "节次待定"
+                : $"{TargetTime}（节次待定）";
+        }
+    }
 
     public override string ToString() => Kind switch
     {
@@ -51,6 +82,29 @@ public sealed record TiaokeCommand(
         TiaokeCommandKind.Swap => $"第{Lesson}节 ↔ 第{SwapWith}节 互换",
         _ => $"{LessonLabel} {FromSubject}→{ToSubject}"
     };
+}
+
+/// <summary>候选节次：用于「今天有两节体育，您指哪一节」的反问。</summary>
+public sealed record LessonCandidate(int Lesson, string SubjectName, string TimeLabel);
+
+/// <summary>
+/// 需要老师补充节次的请求：原样保留整批指令，老师回复 #确认 N 后替换对应节次再执行。
+/// </summary>
+public sealed record TiaokeClarification(
+    string SubjectName,
+    IReadOnlyList<LessonCandidate> Candidates,
+    IReadOnlyList<TiaokeCommand> Commands,
+    int CommandIndex)
+{
+    /// <summary>生成反问文案；候选最多列 4 个，避免大屏刷屏。</summary>
+    public string BuildQuestion()
+    {
+        var options = string.Join(
+            " 或 ",
+            Candidates.Take(4).Select(candidate => $"#确认 {candidate.Lesson}（{candidate.TimeLabel}）"));
+        var subjectLabel = SubjectName.EndsWith('课') ? SubjectName : SubjectName + "课";
+        return $"检测到调课意图，请问您是指今天的第几节{subjectLabel}？请回复：{options}";
+    }
 }
 
 /// <summary>
@@ -82,13 +136,19 @@ public sealed record TiaokeParseResult(bool Success, IReadOnlyList<TiaokeCommand
 /// </summary>
 public sealed record BatchPatchOutcome(
     IReadOnlyList<string> Applied,
-    IReadOnlyList<string> Failures)
+    IReadOnlyList<string> Failures,
+    TiaokeClarification? Clarification = null)
 {
     public bool AnyApplied => Applied.Count > 0;
     public bool AllSucceeded => Failures.Count == 0 && Applied.Count > 0;
 
     public string Summary()
     {
+        if (Clarification is not null)
+        {
+            return Clarification.BuildQuestion();
+        }
+
         if (Applied.Count == 0 && Failures.Count == 0)
         {
             return "没有需要执行的调课";

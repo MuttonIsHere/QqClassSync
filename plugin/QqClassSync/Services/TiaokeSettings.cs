@@ -84,6 +84,24 @@ public partial class TiaokeSettings : ObservableObject
     [ObservableProperty]
     private bool _aiConfirmBeforeSend = true;
 
+    /// <summary>
+    /// 是否启用前置课程偏移（Pre-class shift）。默认关闭。
+    /// 打开后课表第 1 行被视为占位行，老师说的「第 1 节」落到第 2 行。
+    /// </summary>
+    [ObservableProperty]
+    private bool _preClassOffsetEnabled;
+
+    /// <summary>
+    /// 前置占位行的名称（各校叫法不同，由用户自己填，默认空）。
+    /// 填了以后「早读改数学」这类指令会直接落到第 1 行；留空则只做节次偏移。
+    /// </summary>
+    [ObservableProperty]
+    private string _preClassLabel = string.Empty;
+
+    /// <summary>多候选节次时是否在 ClassIsland 大屏弹可点击的选择框（关闭则回退到 QQ 文字反问）。</summary>
+    [ObservableProperty]
+    private bool _screenPickEnabled = true;
+
     [JsonIgnore]
     public string FilePath { get; private set; } = string.Empty;
 
@@ -184,6 +202,9 @@ public partial class TiaokeSettings : ObservableObject
         AiBaseUrl = other.AiBaseUrl;
         AiModel = other.AiModel;
         AiConfirmBeforeSend = other.AiConfirmBeforeSend;
+        PreClassOffsetEnabled = other.PreClassOffsetEnabled;
+        PreClassLabel = other.PreClassLabel;
+        ScreenPickEnabled = other.ScreenPickEnabled;
     }
 
     /// <summary>
@@ -233,6 +254,9 @@ public partial class TiaokeSettings : ObservableObject
         AiApiKey = (AiApiKey ?? string.Empty).Trim();
         AiBaseUrl = AiParsePolicy.NormalizeBaseUrl(AiBaseUrl);
         AiModel = AiParsePolicy.NormalizeModel(AiModel);
+
+        // 前置行名称只去空白：留空就是留空，不塞任何默认校名。
+        PreClassLabel = PreClassShift.Normalize(PreClassLabel);
     }
 
     public void Save()

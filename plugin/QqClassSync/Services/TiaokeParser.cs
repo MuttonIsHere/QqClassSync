@@ -33,6 +33,12 @@ public sealed class TiaokeParser
         $@"(?<partA>{Part})\s*第\s*(?<a>{Num})\s*节\s*(?:和|与|跟)\s*(?<partB>{Part})\s*第\s*(?<b>{Num})\s*节\s*(?:互换|交换|对调)",
         RegexOptions.Compiled);
 
+    // 「体育课改英语」：没有节次的纯文本兜底，执行前由本地课表反查唯一节次；
+    // 只有明确带 #调课 的消息才会走到这里，避免把闲聊里的「作业改成…」当成指令。
+    private static readonly Regex SubjectOnlyPattern = new(
+        $@"^(?:今天|明天)?\s*(?<from>{Subject})\s*(?:课|老师)?\s*(?:上不了|不上了|有事|临时有事)?\s*(?:改成|换成|改为|换为|调成|改|换)\s*(?<to>{Subject})\s*(?:课)?$",
+        RegexOptions.Compiled);
+
     // 撤销后的节次列表：第3,5节 / 第3、5节 / 第3节和第5节
     private static readonly Regex UndoLessonsPattern = new(
         $@"第\s*(?<ns>{Num}(?:\s*[,，、和与]\s*{Num})*)\s*节",
@@ -161,6 +167,32 @@ public sealed class TiaokeParser
                 }
 
                 commands.Add(TiaokeCommand.Apply(lesson, from, to, text.Trim(), single.Groups["part"].Value.Trim()));
+                continue;
+            }
+
+            // 4) 纯文本兜底：只说科目、没说节次（「体育课改英语」）。
+            //    只有明确带关键词的消息才走这里，节次交给执行层用当天课表反查。
+            if (!segment.Contains('节') && text.Contains(keyword, StringComparison.Ordinal))
+            {
+                var subjectSegment = segment;
+                var targetTime = StripLeadingTime(ref subjectSegment);
+                var subjectOnly = SubjectOnlyPattern.Match(subjectSegment);
+                if (subjectOnly.Success)
+                {
+                    var from = StripDayPrefix(subjectOnly.Groups["from"].Value.Trim());
+                    var to = StripDayPrefix(subjectOnly.Groups["to"].Value.Trim());
+                    if (from.Length > 0
+                        && to.Length > 0
+                        && !string.Equals(from, to, StringComparison.Ordinal))
+                    {
+                        commands.Add(TiaokeCommand.Apply(
+                            0,
+                            from,
+                            to,
+                            text.Trim(),
+                            targetTime: targetTime));
+                    }
+                }
             }
         }
 
@@ -182,8 +214,53 @@ public sealed class TiaokeParser
         return TiaokeParseResult.Ok(commands);
     }
 
-    private static TiaokeParseResult ParseUndo(string text, string undoToken)
+    /// <summary>去掉「今天/明天」前缀，避免被当成科目名的一部分。</summary>
+    private static string StripDayPrefix(string value) =>
+        value.StartsWith("今天", StringComparison.Ordinal) ? value[2..]
+        : value.StartsWith("明天", StringComparison.Ordinal) ? value[2..]
+        : value;
+
+    /// <summary>
+    /// 剥掉纯文本指令开头的时间词：返回时段（如「下午」），并把 value 改成剩下的科目部分。
+    /// 「明天/昨天」原样返回给反查层，由那里明确拒绝非今天的调课。
+    /// </summary>
+    private static string StripLeadingTime(ref string value)
     {
+        var text = value.TrimStart();
+        var datePrefix = string.Empty;
+        foreach (var token in new[] { "明天", "昨天", "后天" })
+        {
+            if (text.StartsWith(token, StringComparison.Ordinal))
+            {
+                datePrefix = token;
+                text = text[token.Length..].TrimStart();
+                break;
+            }
+        }
+
+        if (text.StartsWith("今天", StringComparison.Ordinal))
+        {
+            text = text[2..].TrimStart();
+        }
+
+        foreach (var (token, canonical) in new[]
+                 {
+                     ("上午", "上午"), ("早上", "上午"), ("中午", "中午"),
+                     ("下午", "下午"), ("晚上", "晚上")
+                 })
+        {
+            if (text.StartsWith(token, StringComparison.Ordinal))
+            {
+                value = text[token.Length..].TrimStart();
+                return datePrefix + canonical;
+            }
+        }
+
+        value = text;
+        return datePrefix;
+    }
+
+    private static TiaokeParseResult ParseUndo(string text, string undoToken)    {
         var tail = text[(text.IndexOf(undoToken, StringComparison.Ordinal) + undoToken.Length)..];
         var lessons = new List<int>();
         foreach (Match match in UndoLessonsPattern.Matches(tail))

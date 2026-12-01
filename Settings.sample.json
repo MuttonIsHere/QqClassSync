@@ -11,5 +11,9 @@
   "AiApiKey": "sk-xxxxxxxx",
   "AiBaseUrl": "",
   "AiModel": "",
-  "AiConfirmBeforeSend": true
+  "AiConfirmBeforeSend": true,
+
+  "PreClassOffsetEnabled": false,
+  "PreClassLabel": "",
+  "ScreenPickEnabled": true
 }

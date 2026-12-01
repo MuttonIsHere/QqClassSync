@@ -21,3 +21,7 @@ spike/legacy-csc/
 *.suo
 Thumbs.db
 .DS_Store
+
+# 本机调试/交付产物（不入库）
+deliver/
+tools/InspectPlugin/
