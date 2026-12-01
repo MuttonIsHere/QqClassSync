@@ -212,6 +212,15 @@ public static class AiResponseParser
             ? ReadString(teacherElement).Trim()
             : string.Empty;
 
+        // 目标日期：模型只负责摘原文说法（今天/明天/下周一），换算成具体日期由执行层做。
+        var targetDate = TryGetAnyProperty(element, out var dateElement, "TargetDate", "Date", "Day", "When")
+            ? ReadString(dateElement).Trim()
+            : string.Empty;
+        if (targetDate.Length == 0)
+        {
+            targetDate = RelativeDateResolver.Extract(lessonText) ?? string.Empty;
+        }
+
         if (lesson is < 0 or > 20)
         {
             return null;
@@ -278,7 +287,8 @@ public static class AiResponseParser
             ambiguity,
             lessonText,
             targetTime,
-            originalTeacher);
+            originalTeacher,
+            targetDate);
     }
 
     /// <summary>从「下午第二节」这类文本里取第一个数字（中文/阿拉伯都支持）。</summary>
@@ -382,6 +392,7 @@ public static class AiResponseParser
 /// <param name="Confidence">模型自评置信度 0-1；缺省视为 1。</param>
 /// <param name="Ambiguity">模型自报的歧义说明；非空时强制走「#确认」流程。</param>
 /// <param name="LessonText">模型看到的原始时间说法（如「下午第二节」），用于时段换算。</param>
+/// <param name="TargetDate">模型摘下来的日期说法（今天/明天/下周一），由执行层换算成具体日期。</param>
 public sealed record AiParseOutcome(
     int Lesson,
     string OriginalSubject,
@@ -391,4 +402,5 @@ public sealed record AiParseOutcome(
     string Ambiguity = "",
     string LessonText = "",
     string TargetTime = "",
-    string OriginalTeacher = "");
+    string OriginalTeacher = "",
+    string TargetDate = "");

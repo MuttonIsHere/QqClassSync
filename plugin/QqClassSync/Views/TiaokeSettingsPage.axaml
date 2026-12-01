@@ -88,17 +88,42 @@
             </controls:SettingsExpander>
 
             <controls:SettingsExpander IconSource="{ci:FluentIconSource Glyph=&#xE7C4;}"
-                                       Header="多候选时大屏选择"
-                                       Description="同一科目有多节、无法自动判定时，在 ClassIsland 大屏弹出可点击的节次选择框；关闭则回退到 QQ 文字反问">
+                                       Header="确认方式"
+                                       Description="开启后待确认的调课在桌面悬浮胶囊里处理；关闭则回退到 ClassIsland 大屏选择框 / 文字反问">
+                <controls:SettingsExpander.Footer>
+                    <ToggleSwitch IsChecked="{Binding CapsuleEnabled, Mode=TwoWay}" />
+                </controls:SettingsExpander.Footer>
+            </controls:SettingsExpander>
+
+            <controls:SettingsExpander IconSource="{ci:FluentIconSource Glyph=&#xE7C4;}"
+                                       Header="上课时静默"
+                                       Description="上课中收到需要确认的调课先存队列，下课后自动弹出；紧急指令（马上/立刻/急事）不受限制">
+                <controls:SettingsExpander.Footer>
+                    <ToggleSwitch IsChecked="{Binding QuietDuringClass, Mode=TwoWay}" />
+                </controls:SettingsExpander.Footer>
+            </controls:SettingsExpander>
+
+            <controls:SettingsExpander IconSource="{ci:FluentIconSource Glyph=&#xE7C4;}"
+                                       Header="考试时静默"
+                                       Description="小橙看班处于考试模式时不弹胶囊，考试结束后再提示；读不到考试状态时按未考试处理">
+                <controls:SettingsExpander.Footer>
+                    <ToggleSwitch IsChecked="{Binding QuietDuringExam, Mode=TwoWay}" />
+                </controls:SettingsExpander.Footer>
+            </controls:SettingsExpander>
+
+            <controls:SettingsExpander IconSource="{ci:FluentIconSource Glyph=&#xE7C4;}"
+                                       Header="胶囊预览"
+                                       Description="只渲染一次悬浮胶囊，不修改课表；用来确认大小、位置和按钮是否顺手">
                 <controls:SettingsExpander.Footer>
                     <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                        <Button Click="OnPreviewPickClick" ToolTip.Tip="只预览界面，不会修改课表">
+                        <Button Click="OnPreviewCapsuleClick" ToolTip.Tip="只预览界面，不会修改课表">
                             <StackPanel Orientation="Horizontal" Spacing="6">
                                 <ci:FluentIcon Glyph="&#xE7B3;" />
                                 <TextBlock Text="预览" />
                             </StackPanel>
                         </Button>
-                        <ToggleSwitch IsChecked="{Binding ScreenPickEnabled, Mode=TwoWay}" />
+                        <ToggleSwitch IsChecked="{Binding ScreenPickEnabled, Mode=TwoWay}"
+                                      ToolTip.Tip="胶囊关闭时，仍允许用大屏选择框" />
                     </StackPanel>
                 </controls:SettingsExpander.Footer>
             </controls:SettingsExpander>

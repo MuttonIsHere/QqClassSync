@@ -113,11 +113,14 @@ internal static class LessonDisambiguatorTests
             Subjects);
         failed += Check(!noTimeTable.Success && noTimeTable.Reason.Contains("时间表"), "没有时间表 → 不猜");
 
+        // 日期由执行层按 TargetDate 处理，反查层只认时段：把「明天」去掉后仍能锁定下午两节之一。
         var tomorrow = LessonDisambiguator.Resolve(
             Apply("体育", "英语", targetTime: "明天下午"),
             Timetable,
             Subjects);
-        failed += Check(!tomorrow.Success && tomorrow.Reason.Contains("今天"), "非今天的调课 → 明确拒绝");
+        failed += Check(
+            tomorrow is { Success: true, Lesson: 6 },
+            "「明天下午」的日期不参与反查，仍按下午锁定第 6 节");
 
         // 反问文案
         var question = new TiaokeClarification("体育", noTime.Candidates, [], 0).BuildQuestion();

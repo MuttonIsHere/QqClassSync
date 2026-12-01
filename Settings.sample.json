@@ -15,5 +15,11 @@
 
   "PreClassOffsetEnabled": false,
   "PreClassLabel": "",
-  "ScreenPickEnabled": true
+  "ScreenPickEnabled": true,
+
+  "CapsuleEnabled": true,
+  "QuietDuringClass": true,
+  "QuietDuringExam": true,
+  "CapsuleX": -1,
+  "CapsuleY": -1
 }

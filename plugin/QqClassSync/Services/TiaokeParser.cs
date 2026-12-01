@@ -18,25 +18,27 @@ public sealed class TiaokeParser
     private const string Num = @"[0-9零〇一二两三四五六七八九十百]{1,3}";
     // 时段限定：上午/下午/中午/晚上（可省略）
     private const string Part = @"(?:上午|下午|中午|晚上|早上)?";
+    // 日期：今天/明天/后天/下周一/12月5日（可省略）
+    private const string Date = @"(?:" + RelativeDateResolver.TokenPattern + @")";
     // 科目：不含空白与标点/数字，长度 1-8
     private const string Subject = @"[^\s，,。；;、:：!！?？0-9]{1,8}";
 
     private static readonly Regex SinglePattern = new(
-        $@"(?<part>{Part})\s*第\s*(?<lesson>{Num})\s*节\s*(?<from>{Subject})?\s*(?:改成|换成|改为|换为|调成|改|换)\s*(?<to>{Subject})",
+        $@"(?<date>{Date})?\s*(?<part>{Part})\s*第\s*(?<lesson>{Num})\s*节\s*(?<from>{Subject})?\s*(?:改成|换成|改为|换为|调成|改|换)\s*(?<to>{Subject})",
         RegexOptions.Compiled);
 
     private static readonly Regex PairSamePattern = new(
-        $@"(?<part>{Part})\s*第\s*(?<a>{Num})\s*节\s*(?:和|与|跟|、)\s*第\s*(?<b>{Num})\s*节\s*(?:都|一起|全部|均)?\s*(?:改成|换成|改为|换为|调成|改|换)\s*(?<to>{Subject})",
+        $@"(?<date>{Date})?\s*(?<part>{Part})\s*第\s*(?<a>{Num})\s*节\s*(?:和|与|跟|、)\s*第\s*(?<b>{Num})\s*节\s*(?:都|一起|全部|均)?\s*(?:改成|换成|改为|换为|调成|改|换)\s*(?<to>{Subject})",
         RegexOptions.Compiled);
 
     private static readonly Regex SwapPattern = new(
-        $@"(?<partA>{Part})\s*第\s*(?<a>{Num})\s*节\s*(?:和|与|跟)\s*(?<partB>{Part})\s*第\s*(?<b>{Num})\s*节\s*(?:互换|交换|对调)",
+        $@"(?<date>{Date})?\s*(?<partA>{Part})\s*第\s*(?<a>{Num})\s*节\s*(?:和|与|跟)\s*(?<partB>{Part})\s*第\s*(?<b>{Num})\s*节\s*(?:互换|交换|对调)",
         RegexOptions.Compiled);
 
     // 「体育课改英语」：没有节次的纯文本兜底，执行前由本地课表反查唯一节次；
     // 只有明确带 #调课 的消息才会走到这里，避免把闲聊里的「作业改成…」当成指令。
     private static readonly Regex SubjectOnlyPattern = new(
-        $@"^(?:今天|明天)?\s*(?<from>{Subject})\s*(?:课|老师)?\s*(?:上不了|不上了|有事|临时有事)?\s*(?:改成|换成|改为|换为|调成|改|换)\s*(?<to>{Subject})\s*(?:课)?$",
+        $@"^(?:今天|明天|后天|下周[一二三四五六日天])?\s*(?<from>{Subject})\s*(?:课|老师)?\s*(?:上不了|不上了|有事|临时有事)?\s*(?:改成|换成|改为|换为|调成|改|换)\s*(?<to>{Subject})\s*(?:课)?$",
         RegexOptions.Compiled);
 
     // 撤销后的节次列表：第3,5节 / 第3、5节 / 第3节和第5节
@@ -125,8 +127,9 @@ public sealed class TiaokeParser
             {
                 var to = pairSame.Groups["to"].Value.Trim();
                 var part = pairSame.Groups["part"].Value.Trim();
-                commands.Add(TiaokeCommand.Apply(a1, string.Empty, to, text.Trim(), part));
-                commands.Add(TiaokeCommand.Apply(b1, string.Empty, to, text.Trim(), part));
+                var date = pairSame.Groups["date"].Value.Trim();
+                commands.Add(TiaokeCommand.Apply(a1, string.Empty, to, text.Trim(), part, targetDate: date));
+                commands.Add(TiaokeCommand.Apply(b1, string.Empty, to, text.Trim(), part, targetDate: date));
                 continue;
             }
 
@@ -146,7 +149,7 @@ public sealed class TiaokeParser
                     continue;
                 }
 
-                commands.Add(TiaokeCommand.Swap(a2, b2, text.Trim()));
+                commands.Add(TiaokeCommand.Swap(a2, b2, text.Trim(), swap.Groups["date"].Value.Trim()));
                 continue;
             }
 
@@ -166,7 +169,13 @@ public sealed class TiaokeParser
                     continue;
                 }
 
-                commands.Add(TiaokeCommand.Apply(lesson, from, to, text.Trim(), single.Groups["part"].Value.Trim()));
+                commands.Add(TiaokeCommand.Apply(
+                    lesson,
+                    from,
+                    to,
+                    text.Trim(),
+                    single.Groups["part"].Value.Trim(),
+                    targetDate: single.Groups["date"].Value.Trim()));
                 continue;
             }
 
@@ -175,12 +184,12 @@ public sealed class TiaokeParser
             if (!segment.Contains('节') && text.Contains(keyword, StringComparison.Ordinal))
             {
                 var subjectSegment = segment;
-                var targetTime = StripLeadingTime(ref subjectSegment);
+                var targetTime = StripLeadingTime(ref subjectSegment, out var dateToken);
                 var subjectOnly = SubjectOnlyPattern.Match(subjectSegment);
                 if (subjectOnly.Success)
                 {
-                    var from = StripDayPrefix(subjectOnly.Groups["from"].Value.Trim());
-                    var to = StripDayPrefix(subjectOnly.Groups["to"].Value.Trim());
+                    var from = StripSubjectSuffix(StripDayPrefix(subjectOnly.Groups["from"].Value.Trim()));
+                    var to = StripSubjectSuffix(StripDayPrefix(subjectOnly.Groups["to"].Value.Trim()));
                     if (from.Length > 0
                         && to.Length > 0
                         && !string.Equals(from, to, StringComparison.Ordinal))
@@ -190,7 +199,8 @@ public sealed class TiaokeParser
                             from,
                             to,
                             text.Trim(),
-                            targetTime: targetTime));
+                            targetTime: targetTime,
+                            targetDate: dateToken));
                     }
                 }
             }
@@ -220,22 +230,32 @@ public sealed class TiaokeParser
         : value.StartsWith("明天", StringComparison.Ordinal) ? value[2..]
         : value;
 
-    /// <summary>
-    /// 剥掉纯文本指令开头的时间词：返回时段（如「下午」），并把 value 改成剩下的科目部分。
-    /// 「明天/昨天」原样返回给反查层，由那里明确拒绝非今天的调课。
-    /// </summary>
-    private static string StripLeadingTime(ref string value)
+    /// <summary>去掉纯文本里的「课/老师」后缀（「体育课」→「体育」），避免进匹配时多一个字。</summary>
+    private static string StripSubjectSuffix(string value)
     {
-        var text = value.TrimStart();
-        var datePrefix = string.Empty;
-        foreach (var token in new[] { "明天", "昨天", "后天" })
+        if (value.EndsWith("老师", StringComparison.Ordinal) && value.Length > 2)
         {
-            if (text.StartsWith(token, StringComparison.Ordinal))
-            {
-                datePrefix = token;
-                text = text[token.Length..].TrimStart();
-                break;
-            }
+            return value[..^2];
+        }
+
+        return value.EndsWith('课') && value.Length > 1 ? value[..^1] : value;
+    }
+
+    /// <summary>
+    /// 剥掉纯文本指令开头的日期/时间词：日期通过 <paramref name="dateToken"/> 返回，
+    /// 返回值只保留时段（如「下午」），value 改成剩下的科目部分。
+    /// </summary>
+    private static string StripLeadingTime(ref string value, out string dateToken)
+    {
+        dateToken = string.Empty;
+        var text = value.TrimStart();
+
+        // 日期词只在开头才算数，避免把科目名里的字当成日期。
+        if (RelativeDateResolver.Extract(text) is { } matchedDate
+            && text.StartsWith(matchedDate, StringComparison.Ordinal))
+        {
+            dateToken = matchedDate;
+            text = text[matchedDate.Length..].TrimStart();
         }
 
         if (text.StartsWith("今天", StringComparison.Ordinal))
@@ -252,16 +272,19 @@ public sealed class TiaokeParser
             if (text.StartsWith(token, StringComparison.Ordinal))
             {
                 value = text[token.Length..].TrimStart();
-                return datePrefix + canonical;
+                return canonical;
             }
         }
 
         value = text;
-        return datePrefix;
+        return string.Empty;
     }
 
-    private static TiaokeParseResult ParseUndo(string text, string undoToken)    {
+    private static TiaokeParseResult ParseUndo(string text, string undoToken)
+    {
         var tail = text[(text.IndexOf(undoToken, StringComparison.Ordinal) + undoToken.Length)..];
+        var dateToken = RelativeDateResolver.Extract(tail) ?? string.Empty;
+
         var lessons = new List<int>();
         foreach (Match match in UndoLessonsPattern.Matches(tail))
         {
@@ -277,10 +300,10 @@ public sealed class TiaokeParser
         var distinct = lessons.Distinct().OrderBy(x => x).ToList();
         if (distinct.Count == 0)
         {
-            return TiaokeParseResult.Ok(TiaokeCommand.Undo(0, text.Trim()));
+            return TiaokeParseResult.Ok(TiaokeCommand.Undo(0, text.Trim(), dateToken));
         }
 
-        return TiaokeParseResult.Ok(distinct.Select(l => TiaokeCommand.Undo(l, text.Trim())).ToList());
+        return TiaokeParseResult.Ok(distinct.Select(l => TiaokeCommand.Undo(l, text.Trim(), dateToken)).ToList());
     }
 
     /// <summary>支持阿拉伯数字与中文数字（一、二、两、十、十二、二十等）。</summary>

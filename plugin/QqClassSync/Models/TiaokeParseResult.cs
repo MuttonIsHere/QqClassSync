@@ -26,6 +26,7 @@ public enum TiaokeCommandKind
 /// <param name="TargetTime">AI 提取的模糊时间（如「下午」「今天」）；没有具体节次时用于本地反查。</param>
 /// <param name="OriginalTeacher">AI 提取的原任课老师（如「体育老师」「王老师」）；用于反推科目。</param>
 /// <param name="IsPreClass">是否指向前置占位行（课表第 1 行，开启前置偏移时才有意义）。</param>
+/// <param name="TargetDate">目标日期的原始说法（今天/明天/下周一…）；空表示今天。</param>
 public sealed record TiaokeCommand(
     TiaokeCommandKind Kind,
     int Lesson,
@@ -36,7 +37,8 @@ public sealed record TiaokeCommand(
     string DayPart = "",
     string TargetTime = "",
     string OriginalTeacher = "",
-    bool IsPreClass = false)
+    bool IsPreClass = false,
+    string TargetDate = "")
 {
     public static TiaokeCommand Apply(
         int lesson,
@@ -46,14 +48,21 @@ public sealed record TiaokeCommand(
         string dayPart = "",
         string targetTime = "",
         string originalTeacher = "",
-        bool isPreClass = false) =>
-        new(TiaokeCommandKind.Apply, lesson, from, to, 0, raw, dayPart, targetTime, originalTeacher, isPreClass);
+        bool isPreClass = false,
+        string targetDate = "") =>
+        new(TiaokeCommandKind.Apply, lesson, from, to, 0, raw, dayPart, targetTime, originalTeacher, isPreClass, targetDate);
 
-    public static TiaokeCommand Swap(int a, int b, string raw) =>
-        new(TiaokeCommandKind.Swap, a, string.Empty, string.Empty, b, raw);
+    public static TiaokeCommand Swap(int a, int b, string raw, string targetDate = "") =>
+        new(TiaokeCommandKind.Swap, a, string.Empty, string.Empty, b, raw, TargetDate: targetDate);
 
-    public static TiaokeCommand Undo(int lesson, string raw) =>
-        new(TiaokeCommandKind.Undo, lesson, string.Empty, string.Empty, 0, raw);
+    public static TiaokeCommand Undo(int lesson, string raw, string targetDate = "") =>
+        new(TiaokeCommandKind.Undo, lesson, string.Empty, string.Empty, 0, raw, TargetDate: targetDate);
+
+    /// <summary>日期前缀（今天/空 都返回空串）。</summary>
+    private string DateLabel =>
+        string.IsNullOrWhiteSpace(TargetDate) || TargetDate.Trim() is "今天" or "今日" or "今儿"
+            ? string.Empty
+            : TargetDate.Trim();
 
     /// <summary>给老师看的节次写法：带时段时显示「下午第2节」，前置行显示「前置课程」。</summary>
     public string LessonLabel
@@ -62,24 +71,25 @@ public sealed record TiaokeCommand(
         {
             if (IsPreClass)
             {
-                return "前置课程";
+                return DateLabel + "前置课程";
             }
 
             if (Lesson > 0)
             {
-                return string.IsNullOrWhiteSpace(DayPart) ? $"第{Lesson}节" : $"{DayPart}第{Lesson}节";
+                var lesson = string.IsNullOrWhiteSpace(DayPart) ? $"第{Lesson}节" : $"{DayPart}第{Lesson}节";
+                return DateLabel + lesson;
             }
 
             return string.IsNullOrWhiteSpace(TargetTime)
-                ? "节次待定"
-                : $"{TargetTime}（节次待定）";
+                ? DateLabel + "节次待定"
+                : $"{DateLabel}{TargetTime}（节次待定）";
         }
     }
 
     public override string ToString() => Kind switch
     {
-        TiaokeCommandKind.Undo => Lesson > 0 ? $"撤销调课（第{Lesson}节）" : "撤销调课",
-        TiaokeCommandKind.Swap => $"第{Lesson}节 ↔ 第{SwapWith}节 互换",
+        TiaokeCommandKind.Undo => Lesson > 0 ? $"撤销调课（{DateLabel}第{Lesson}节）" : $"撤销{DateLabel}调课",
+        TiaokeCommandKind.Swap => $"{DateLabel}第{Lesson}节 ↔ 第{SwapWith}节 互换",
         _ => $"{LessonLabel} {FromSubject}→{ToSubject}"
     };
 }
@@ -94,7 +104,8 @@ public sealed record TiaokeClarification(
     string SubjectName,
     IReadOnlyList<LessonCandidate> Candidates,
     IReadOnlyList<TiaokeCommand> Commands,
-    int CommandIndex)
+    int CommandIndex,
+    string DateLabel = "")
 {
     /// <summary>生成反问文案；候选最多列 4 个，避免大屏刷屏。</summary>
     public string BuildQuestion()
@@ -103,7 +114,8 @@ public sealed record TiaokeClarification(
             " 或 ",
             Candidates.Take(4).Select(candidate => $"#确认 {candidate.Lesson}（{candidate.TimeLabel}）"));
         var subjectLabel = SubjectName.EndsWith('课') ? SubjectName : SubjectName + "课";
-        return $"检测到调课意图，请问您是指今天的第几节{subjectLabel}？请回复：{options}";
+        var when = string.IsNullOrWhiteSpace(DateLabel) ? "今天的" : $"{DateLabel}的";
+        return $"检测到调课意图，请问您是指{when}第几节{subjectLabel}？请回复：{options}";
     }
 }
 

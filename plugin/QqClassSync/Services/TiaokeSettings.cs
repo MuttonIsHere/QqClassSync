@@ -102,6 +102,26 @@ public partial class TiaokeSettings : ObservableObject
     [ObservableProperty]
     private bool _screenPickEnabled = true;
 
+    /// <summary>用桌面悬浮胶囊代替全屏选择窗口（默认开启）。</summary>
+    [ObservableProperty]
+    private bool _capsuleEnabled = true;
+
+    /// <summary>上课期间不弹胶囊，攒到下课后一起提示（默认开启）。</summary>
+    [ObservableProperty]
+    private bool _quietDuringClass = true;
+
+    /// <summary>小橙看班处于考试模式时不弹胶囊（默认开启）。</summary>
+    [ObservableProperty]
+    private bool _quietDuringExam = true;
+
+    /// <summary>胶囊上次停留的 X 坐标（屏幕像素）；-1 表示未设置。</summary>
+    [ObservableProperty]
+    private double _capsuleX = -1;
+
+    /// <summary>胶囊上次停留的 Y 坐标（屏幕像素）；-1 表示未设置。</summary>
+    [ObservableProperty]
+    private double _capsuleY = -1;
+
     [JsonIgnore]
     public string FilePath { get; private set; } = string.Empty;
 
@@ -205,6 +225,11 @@ public partial class TiaokeSettings : ObservableObject
         PreClassOffsetEnabled = other.PreClassOffsetEnabled;
         PreClassLabel = other.PreClassLabel;
         ScreenPickEnabled = other.ScreenPickEnabled;
+        CapsuleEnabled = other.CapsuleEnabled;
+        QuietDuringClass = other.QuietDuringClass;
+        QuietDuringExam = other.QuietDuringExam;
+        CapsuleX = other.CapsuleX;
+        CapsuleY = other.CapsuleY;
     }
 
     /// <summary>

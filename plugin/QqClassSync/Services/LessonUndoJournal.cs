@@ -22,11 +22,13 @@ public sealed class LessonUndoJournal
     private const int MaxKeepDays = 7;
 
     private readonly List<LessonPatchRecord> _records;
+    private readonly List<OverlayRecord> _overlays;
 
-    private LessonUndoJournal(string filePath, List<LessonPatchRecord> records)
+    private LessonUndoJournal(string filePath, List<LessonPatchRecord> records, List<OverlayRecord> overlays)
     {
         FilePath = filePath;
         _records = records;
+        _overlays = overlays;
     }
 
     public string FilePath { get; }
@@ -34,6 +36,7 @@ public sealed class LessonUndoJournal
     public static LessonUndoJournal Load(string filePath)
     {
         var records = new List<LessonPatchRecord>();
+        var overlays = new List<OverlayRecord>();
         try
         {
             if (File.Exists(filePath))
@@ -43,15 +46,21 @@ public sealed class LessonUndoJournal
                 {
                     records = loaded.Records;
                 }
+
+                if (loaded?.Overlays is not null)
+                {
+                    overlays = loaded.Overlays;
+                }
             }
         }
         catch
         {
             // 日志坏了就从空开始，不要让插件加载失败。
             records = new List<LessonPatchRecord>();
+            overlays = new List<OverlayRecord>();
         }
 
-        var journal = new LessonUndoJournal(filePath, records);
+        var journal = new LessonUndoJournal(filePath, records, overlays);
         journal.Prune(DateTime.Today);
         return journal;
     }
@@ -96,13 +105,27 @@ public sealed class LessonUndoJournal
     /// <summary>清空某天的记录（整天撤销后调用）。</summary>
     public void Clear(DateTime date) => _records.RemoveAll(r => r.Date.Date == date.Date);
 
+    /// <summary>记录某天新建的临时层（用于撤销时恢复原有预定课表）。</summary>
+    public void AddOverlay(OverlayRecord record) => _overlays.Add(record);
+
+    /// <summary>某天的临时层记录；没有则 null。</summary>
+    public OverlayRecord? FindOverlay(DateTime date) =>
+        _overlays.LastOrDefault(r => r.Date.Date == date.Date);
+
+    public void RemoveOverlay(DateTime date) => _overlays.RemoveAll(r => r.Date.Date == date.Date);
+
     /// <summary>清空全部记录。</summary>
-    public void ClearAll() => _records.Clear();
+    public void ClearAll()
+    {
+        _records.Clear();
+        _overlays.Clear();
+    }
 
     public void Prune(DateTime today)
     {
         var cutoff = today.Date.AddDays(-MaxKeepDays);
         _records.RemoveAll(r => r.Date.Date < cutoff);
+        _overlays.RemoveAll(r => r.Date.Date < cutoff);
     }
 
     public void Save()
@@ -115,7 +138,7 @@ public sealed class LessonUndoJournal
                 Directory.CreateDirectory(directory);
             }
 
-            var payload = new JournalFile { Records = _records };
+            var payload = new JournalFile { Records = _records, Overlays = _overlays };
             File.WriteAllText(FilePath, JsonSerializer.Serialize(payload, JsonOptions));
         }
         catch
@@ -127,5 +150,6 @@ public sealed class LessonUndoJournal
     private sealed class JournalFile
     {
         public List<LessonPatchRecord>? Records { get; set; }
+        public List<OverlayRecord>? Overlays { get; set; }
     }
 }

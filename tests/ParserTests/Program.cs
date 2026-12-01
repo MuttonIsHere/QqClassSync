@@ -83,6 +83,10 @@ internal static class Program
         _failed += PreClassOffsetTests.Run();
 
         Console.WriteLine();
+        Console.WriteLine("=== 跨天调课日期 ===");
+        _failed += RelativeDateTests.Run();
+
+        Console.WriteLine();
         Console.WriteLine("=== AI HTTP 调用（本地假服务器） ===");
         _failed += AiHttpIntegrationTests.Run();
 

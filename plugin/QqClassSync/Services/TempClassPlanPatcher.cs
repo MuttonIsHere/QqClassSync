@@ -46,29 +46,85 @@ public sealed class TempClassPlanPatcher(
     {
         var applied = new List<string>();
         var failures = new List<string>();
-
-        var profile = profileService.Profile;
         var today = timeService.GetCurrentLocalDateTime().Date;
 
-        var workItems = commands.Where(c => c.Kind is TiaokeCommandKind.Apply or TiaokeCommandKind.Swap).ToList();
-        if (workItems.Count == 0)
+        // 1) 解析目标日期并分组：日期不合法（过去/太远）直接失败，不猜。
+        var groups = new List<(DateTime Date, List<int> Indices)>();
+        var byDate = new Dictionary<DateTime, List<int>>();
+        for (var i = 0; i < commands.Count; i++)
+        {
+            var command = commands[i];
+            if (!RelativeDateResolver.TryResolve(command.TargetDate, today, out var date, out var dateError))
+            {
+                var message = $"{command.LessonLabel}：{dateError}";
+                failures.Add(message);
+                TiaokeLog.Warn(logger, "目标日期无效：{Reason}", message);
+                continue;
+            }
+
+            if (!byDate.TryGetValue(date, out var indices))
+            {
+                indices = new List<int>();
+                byDate[date] = indices;
+                groups.Add((date, indices));
+            }
+
+            indices.Add(i);
+        }
+
+        // 2) 每个日期单独跑一套「反查 → 校验 → 建临时层 → 写入」，互不影响。
+        foreach (var (date, indices) in groups)
+        {
+            var clarification = ApplyForDate(date, indices, commands, today, applied, failures);
+            if (clarification is not null)
+            {
+                return new BatchPatchOutcome(applied, failures, clarification);
+            }
+        }
+
+        if (applied.Count == 0 && failures.Count == 0)
         {
             failures.Add("没有可执行的调课指令");
-            return new BatchPatchOutcome(applied, failures);
         }
 
-        var plan = lessonsService.GetClassPlanByDate(today, out var planId);
+        return new BatchPatchOutcome(applied, failures);
+    }
+
+    /// <summary>
+    /// 在指定日期上执行一组调课。返回非 null 表示需要补充节次，整批暂停。
+    /// </summary>
+    private TiaokeClarification? ApplyForDate(
+        DateTime date,
+        IReadOnlyList<int> indices,
+        IReadOnlyList<TiaokeCommand> allCommands,
+        DateTime today,
+        List<string> applied,
+        List<string> failures)
+    {
+        var profile = profileService.Profile;
+        var dateLabel = date == today ? string.Empty : RelativeDateResolver.Describe(date, today);
+        var datePrefix = dateLabel.Length == 0 ? "今天" : dateLabel;
+
+        var items = indices
+            .Select(i => (Index: i, Command: allCommands[i]))
+            .Where(x => x.Command.Kind is TiaokeCommandKind.Apply or TiaokeCommandKind.Swap)
+            .ToList();
+        if (items.Count == 0)
+        {
+            return null;
+        }
+
+        var plan = lessonsService.GetClassPlanByDate(date, out var planId);
         if (plan is null || planId is null)
         {
-            failures.Add("今天没有生效的课表");
-            return new BatchPatchOutcome(applied, failures);
+            failures.Add($"{datePrefix}暂无课表，无法调课");
+            TiaokeLog.Warn(logger, "目标日期没有生效课表：{Date}", date);
+            return null;
         }
 
-        // 1) 时段换算 + 科目落点：都基于「源课表」做，临时层是它的副本，结果一致。
-        //    先算清楚每条指令要落到哪个科目，再决定要不要建临时层，
-        //    避免「科目写错 → 建了个空临时层 → 大屏一直挂着（临时层）却什么都没改」。
-        //    前置偏移（Pre-class shift）在这里统一生效：内部一律用「老师说的第 N 节」，
-        //    只在最终写档案时换算成课表行，撤销/提示/日志都还是老师能看懂的说法。
+        // 时段换算 + 科目落点：都基于「源课表」做，临时层是它的副本，结果一致。
+        // 前置偏移（Pre-class shift）在这里统一生效：内部一律用「老师说的第 N 节」，
+        // 只在最终写档案时换算成课表行，撤销/提示/日志都还是老师能看懂的说法。
         var offset = PreClassShift.ResolveOffset(settings.PreClassOffsetEnabled);
         var preClassLabel = settings.PreClassLabel;
         var candidates = BuildCandidates(profile);
@@ -76,23 +132,25 @@ public sealed class TempClassPlanPatcher(
         var timetable = BuildTimetable(profile, plan, slots, offset);
 
         // 指向前置占位行的指令先归一化：它们不参与「第 N 节」反查，直接落到课表第 1 行。
-        var targeted = ApplyPreClassTargeting(workItems, offset, preClassLabel);
+        var targeted = ApplyPreClassTargeting(items, offset, preClassLabel);
 
-        // 没有具体节次的指令：用 TargetTime / 原科目 / 任课老师去当天课表反查；
-        // 多个候选就返回反问，不能猜。
+        // 没有具体节次的指令：用 TargetTime / 原科目 / 任课老师去课表反查；多个候选就反问，不猜。
         var resolvedWorkItems = ResolveMissingLessons(
             targeted,
             timetable,
             candidates,
+            allCommands,
+            date == today ? string.Empty : datePrefix,
             failures,
             out var clarification);
         if (clarification is not null)
         {
             TiaokeLog.Info(logger,
-                "调课需要补充节次：{Subject}，候选 {Count} 个",
+                "调课需要补充节次：{Subject}（{Date}），候选 {Count} 个",
                 clarification.SubjectName,
+                date.ToString("yyyy-MM-dd"),
                 clarification.Candidates.Count);
-            return new BatchPatchOutcome(applied, failures, clarification);
+            return clarification;
         }
 
         var prepared = PrepareCommands(profile, plan, resolvedWorkItems, candidates, offset, failures);
@@ -103,18 +161,18 @@ public sealed class TempClassPlanPatcher(
                 failures.Add("没有可执行的调课指令");
             }
 
-            return new BatchPatchOutcome(applied, failures);
+            return null;
         }
 
-        // 2) 冲突/越界校验：有任何阻断项就整批不执行，避免写坏课表。
+        // 冲突/越界校验：有任何阻断项就这一批不执行，避免写坏课表。
         var snapshot = BuildSnapshot(profile, plan, offset);
         var issues = CommandValidator.Validate(prepared.Select(p => p.Command).ToList(), snapshot);
         var blocks = issues.Where(i => i.Level == CommandIssueLevel.Block).ToList();
         if (blocks.Count > 0)
         {
             failures.AddRange(blocks.Select(i => i.Message).Distinct(StringComparer.Ordinal));
-            TiaokeLog.Warn(logger, "调课指令存在冲突，已整批取消：{Reasons}", string.Join("；", blocks.Select(i => i.Message)));
-            return new BatchPatchOutcome(applied, failures);
+            TiaokeLog.Warn(logger, "调课指令存在冲突，已取消该日期：{Reasons}", string.Join("；", blocks.Select(i => i.Message)));
+            return null;
         }
 
         foreach (var warning in issues.Where(i => i.Level == CommandIssueLevel.Warning))
@@ -122,20 +180,26 @@ public sealed class TempClassPlanPatcher(
             TiaokeLog.Info(logger, "调课提示：{Message}", warning.Message);
         }
 
-        // 3) 建临时层并执行（批量只落盘一次）。
+        // 建临时层：跨天时把 enableDateTime 传进去，ClassIsland 会把这次预定挂到目标日期。
         if (!plan.IsOverlay)
         {
-            var overlayId = profileService.CreateTempClassPlan(planId.Value);
+            var originalOrderedId = profile.OrderedSchedules.TryGetValue(date, out var ordered)
+                ? ordered.ClassPlanId
+                : (Guid?)null;
+
+            var overlayId = profileService.CreateTempClassPlan(planId.Value, enableDateTime: date);
             if (overlayId is null)
             {
-                failures.Add("创建临时层课表失败（今天可能已有临时层）");
-                return new BatchPatchOutcome(applied, failures);
+                failures.Add($"{datePrefix}创建临时层失败（该日期可能已有临时层）");
+                return null;
             }
 
             plan = profile.ClassPlans[overlayId.Value];
-            TiaokeLog.Info(logger, "已为今天创建临时层课表：{PlanId}", overlayId);
+            journal.AddOverlay(new OverlayRecord(date, overlayId.Value, originalOrderedId, DateTime.Now));
+            TiaokeLog.Info(logger, "已为 {Date} 创建临时层课表：{PlanId}", date.ToString("yyyy-MM-dd"), overlayId);
         }
 
+        var appliedBefore = applied.Count;
         foreach (var item in prepared)
         {
             if (item.Command.Kind == TiaokeCommandKind.Swap)
@@ -148,13 +212,14 @@ public sealed class TempClassPlanPatcher(
             }
         }
 
-        if (applied.Count > 0)
+        if (applied.Count > appliedBefore)
         {
+            // 每个日期只落盘一次；多日期批量时各日期互不影响。
             profileService.SaveProfile();
             journal.Save();
         }
 
-        return new BatchPatchOutcome(applied, failures);
+        return null;
     }
 
     /// <summary>执行前的准备结果：指令 + 已确定的科目落点（互换时为空）。</summary>
@@ -168,8 +233,8 @@ public sealed class TempClassPlanPatcher(
     /// 开启前置偏移且指令点名了占位行（如「早读改数学」）时，标记为前置行指令：
     /// 节次清零、丢掉时段，直接落到课表第 1 行。
     /// </summary>
-    private IReadOnlyList<TiaokeCommand> ApplyPreClassTargeting(
-        IReadOnlyList<TiaokeCommand> workItems,
+    private IReadOnlyList<(int Index, TiaokeCommand Command)> ApplyPreClassTargeting(
+        IReadOnlyList<(int Index, TiaokeCommand Command)> workItems,
         int offset,
         string preClassLabel)
     {
@@ -178,23 +243,23 @@ public sealed class TempClassPlanPatcher(
             return workItems;
         }
 
-        var result = new List<TiaokeCommand>(workItems.Count);
-        foreach (var command in workItems)
+        var result = new List<(int Index, TiaokeCommand Command)>(workItems.Count);
+        foreach (var item in workItems)
         {
-            if (PreClassShift.TargetsPreClass(command, preClassLabel))
+            if (PreClassShift.TargetsPreClass(item.Command, preClassLabel))
             {
-                result.Add(command with
+                result.Add((item.Index, item.Command with
                 {
                     IsPreClass = true,
                     Lesson = 0,
                     DayPart = string.Empty,
                     TargetTime = string.Empty
-                });
+                }));
                 TiaokeLog.Info(logger, "识别到前置行「{Label}」调课：直接改课表第 1 行", preClassLabel);
                 continue;
             }
 
-            result.Add(command);
+            result.Add(item);
         }
 
         return result;
@@ -390,22 +455,25 @@ public sealed class TempClassPlanPatcher(
     }
 
     /// <summary>
-    /// 没有 Lesson 的调课指令 → 用模糊时间/原科目/老师线索查当天课表。
+    /// 没有 Lesson 的调课指令 → 用模糊时间/原科目/老师线索查目标日期的课表。
     /// 唯一命中就补上节次；多个候选返回反问请求；查不到记失败。
     /// </summary>
     private List<TiaokeCommand> ResolveMissingLessons(
-        IReadOnlyList<TiaokeCommand> workItems,
+        IReadOnlyList<(int Index, TiaokeCommand Command)> workItems,
         IReadOnlyList<TimetableLesson> timetable,
         IReadOnlyList<SubjectCandidate> candidates,
+        IReadOnlyList<TiaokeCommand> allCommands,
+        string dateLabel,
         List<string> failures,
         out TiaokeClarification? clarification)
     {
         clarification = null;
         var resolved = new List<TiaokeCommand>(workItems.Count);
+        var prefix = dateLabel.Length == 0 ? string.Empty : dateLabel;
 
         for (var i = 0; i < workItems.Count; i++)
         {
-            var command = workItems[i];
+            var (globalIndex, command) = workItems[i];
             if (command.Kind != TiaokeCommandKind.Apply || command.Lesson > 0 || command.IsPreClass)
             {
                 resolved.Add(command);
@@ -416,10 +484,11 @@ public sealed class TempClassPlanPatcher(
             if (result.Success)
             {
                 TiaokeLog.Info(logger,
-                    "模糊时间反查：{From}→{To}（{Time}）锁定第 {Lesson} 节",
+                    "模糊时间反查：{From}→{To}（{Time}）锁定{Date}第 {Lesson} 节",
                     command.FromSubject,
                     command.ToSubject,
                     string.IsNullOrWhiteSpace(command.TargetTime) ? "未提时间" : command.TargetTime,
+                    prefix.Length == 0 ? "今天" : prefix,
                     result.Lesson);
                 resolved.Add(command with
                 {
@@ -434,12 +503,13 @@ public sealed class TempClassPlanPatcher(
                 clarification = new TiaokeClarification(
                     result.SubjectName,
                     result.Candidates,
-                    workItems,
-                    i);
+                    allCommands,
+                    globalIndex,
+                    prefix);
                 return resolved;
             }
 
-            failures.Add($"{command.FromSubject}→{command.ToSubject}：{result.Reason}");
+            failures.Add($"{prefix}{command.FromSubject}→{command.ToSubject}：{result.Reason}");
             TiaokeLog.Warn(logger,
                 "无法推断节次：{From}→{To}（{Reason}）",
                 command.FromSubject,
@@ -585,37 +655,62 @@ public sealed class TempClassPlanPatcher(
     }
 
     /// <summary>
-    /// 批量撤销：lessons 为空表示撤销今天全部；否则只恢复指定节次，其他调课保留。
+    /// 批量撤销：默认撤销今天；lessons 为空表示撤销该日期全部。
     /// </summary>
-    public BatchPatchOutcome UndoLessons(IReadOnlyList<int> lessons)
+    public BatchPatchOutcome UndoLessons(IReadOnlyList<int> lessons) =>
+        UndoLessons(timeService.GetCurrentLocalDateTime().Date, lessons);
+
+    /// <summary>按日期撤销：跨天调课只回滚目标日期，绝不碰今天。</summary>
+    public BatchPatchOutcome UndoLessons(DateTime date, IReadOnlyList<int> lessons)
     {
         lock (_sync)
         {
-            return UndoLessonsCore(lessons);
+            return UndoLessonsCore(date.Date, lessons);
         }
     }
 
-    private BatchPatchOutcome UndoLessonsCore(IReadOnlyList<int> lessons)
+    /// <summary>按老师的日期说法撤销（今天/明天/下周一…）；日期不合法时直接失败，不猜。</summary>
+    public BatchPatchOutcome UndoLessons(string? targetDateToken, IReadOnlyList<int> lessons)
+    {
+        var today = timeService.GetCurrentLocalDateTime().Date;
+        if (!RelativeDateResolver.TryResolve(targetDateToken, today, out var date, out var error))
+        {
+            return new BatchPatchOutcome(Array.Empty<string>(), [$"撤销失败：{error}"]);
+        }
+
+        return UndoLessons(date, lessons);
+    }
+
+    private BatchPatchOutcome UndoLessonsCore(DateTime date, IReadOnlyList<int> lessons)
     {
         var applied = new List<string>();
         var failures = new List<string>();
         var profile = profileService.Profile;
         var today = timeService.GetCurrentLocalDateTime().Date;
+        var label = date == today ? string.Empty : RelativeDateResolver.Describe(date, today);
+        var prefix = label;
 
-        if (profile.OverlayClassPlanId is null
-            || !profile.ClassPlans.TryGetValue(profile.OverlayClassPlanId.Value, out var plan))
+        var plan = lessonsService.GetClassPlanByDate(date, out var planId);
+        if (plan is null || planId is null)
         {
-            failures.Add("今天没有临时层课表，无需撤销");
+            failures.Add($"{prefix}暂无课表，无法撤销");
+            return new BatchPatchOutcome(applied, failures);
+        }
+
+        if (!plan.IsOverlay)
+        {
+            failures.Add($"{prefix}没有临时层课表，无需撤销");
             return new BatchPatchOutcome(applied, failures);
         }
 
         if (lessons.Count == 0)
         {
-            profileService.ClearTempClassPlan();
-            journal.Clear(today);
+            RemoveOverlayForDate(profile, date, planId.Value);
+            journal.Clear(date);
             journal.Save();
-            TiaokeLog.Info(logger, "已清除今天的临时层课表（撤销全部调课）");
-            applied.Add("已撤销今天全部调课");
+            profileService.SaveProfile();
+            TiaokeLog.Info(logger, "已清除 {Date} 的临时层课表（撤销全部调课）", date.ToString("yyyy-MM-dd"));
+            applied.Add($"已撤销{prefix}全部调课");
             return new BatchPatchOutcome(applied, failures);
         }
 
@@ -625,13 +720,13 @@ public sealed class TempClassPlanPatcher(
             var planIndex = PreClassShift.ToPlanIndex(lesson, offset);
             if (planIndex < 0 || planIndex >= plan.Classes.Count)
             {
-                failures.Add($"第{lesson}节超出今天课表范围（共 {PreClassShift.LogicalLessonCount(plan.Classes.Count, offset)} 节）");
+                failures.Add($"第{lesson}节超出{prefix}课表范围（共 {PreClassShift.LogicalLessonCount(plan.Classes.Count, offset)} 节）");
                 continue;
             }
 
             // 日志按「课表行」存，撤销时把老师的节次换算成同一套行号再查。
             var row = planIndex + 1;
-            var record = journal.TakeLast(today, row);
+            var record = journal.TakeLast(date, row);
             var originalId = Guid.Empty;
             var originalName = string.Empty;
             if (record is not null)
@@ -648,7 +743,7 @@ public sealed class TempClassPlanPatcher(
             var classInfo = plan.Classes[planIndex];
             classInfo.SubjectId = originalId;
             classInfo.IsChangedClass = false;
-            applied.Add($"第{lesson}节→{originalName}");
+            applied.Add($"{prefix}第{lesson}节→{originalName}");
         }
 
         if (applied.Count > 0)
@@ -658,16 +753,40 @@ public sealed class TempClassPlanPatcher(
             TiaokeLog.Info(logger, "已撤销 {Count} 节的调课：{Items}", applied.Count, string.Join("；", applied));
         }
 
-        // 所有节次都回到源课表 → 清掉临时层，避免一直挂着「（临时层）」。
+        // 所有节次都回到源课表 → 清掉该日期的临时层，避免一直挂着「（临时层）」。
         if (applied.Count > 0 && IsIdenticalToSource(profile, plan))
         {
-            profileService.ClearTempClassPlan();
-            journal.Clear(today);
+            RemoveOverlayForDate(profile, date, planId.Value);
+            journal.Clear(date);
             journal.Save();
+            profileService.SaveProfile();
             applied.Add("（已无调课，临时层已清除）");
         }
 
         return new BatchPatchOutcome(applied, failures);
+    }
+
+    /// <summary>
+    /// 删除指定日期的临时层：恢复该日期原有的预定课表（如果有），
+    /// 并清掉指向它的 OverlayClassPlanId。
+    /// </summary>
+    private void RemoveOverlayForDate(Profile profile, DateTime date, Guid overlayId)
+    {
+        profile.OrderedSchedules.Remove(date);
+        profile.ClassPlans.Remove(overlayId);
+        if (profile.OverlayClassPlanId == overlayId)
+        {
+            profile.OverlayClassPlanId = null;
+        }
+
+        var record = journal.FindOverlay(date);
+        if (record?.OriginalOrderedClassPlanId is { } original
+            && profile.ClassPlans.ContainsKey(original))
+        {
+            profile.OrderedSchedules[date] = new OrderedSchedule { ClassPlanId = original };
+        }
+
+        journal.RemoveOverlay(date);
     }
 
     /// <summary>撤销单节课（保留给设置页）。</summary>

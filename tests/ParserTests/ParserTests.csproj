@@ -21,6 +21,8 @@
     <Compile Include="../../plugin/QqClassSync/Services/LessonTimeResolver.cs" Link="LessonTimeResolver.cs" />
     <Compile Include="../../plugin/QqClassSync/Services/LessonDisambiguator.cs" Link="LessonDisambiguator.cs" />
     <Compile Include="../../plugin/QqClassSync/Services/PreClassShift.cs" Link="PreClassShift.cs" />
+    <Compile Include="../../plugin/QqClassSync/Services/RelativeDateResolver.cs" Link="RelativeDateResolver.cs" />
+    <Compile Include="../../plugin/QqClassSync/Services/ConfirmationRequest.cs" Link="ConfirmationRequest.cs" />
     <Compile Include="../../plugin/QqClassSync/Services/CommandValidator.cs" Link="CommandValidator.cs" />
     <Compile Include="../../plugin/QqClassSync/Services/LessonUndoJournal.cs" Link="LessonUndoJournal.cs" />
     <Compile Include="../../plugin/QqClassSync/Services/AiParsePolicy.cs" Link="AiParsePolicy.cs" />

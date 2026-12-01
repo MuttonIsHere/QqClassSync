@@ -210,25 +210,35 @@ public partial class TiaokeSettingsPage : SettingsPageBase
     }
 
     /// <summary>
-    /// 预览大屏选择框（只渲染同样的窗口，不执行任何调课）。
-    /// 管理员可以在正式使用前确认按钮大小、字号、倒计时是否正常。
+    /// 预览悬浮胶囊（只渲染同样的窗口，不执行任何调课）。
+    /// 管理员可以在正式使用前确认大小、位置、拖动与按钮是否顺手。
     /// </summary>
-    private void OnPreviewPickClick(object? sender, RoutedEventArgs e)
+    private void OnPreviewCapsuleClick(object? sender, RoutedEventArgs e)
     {
         try
         {
-            var request = new TiaokeClarification(
-                "英语",
+            var request = new ConfirmationRequest(
+                ConfirmationKind.Clarification,
+                "预览（不会改课表）",
+                "检测到调课：英语课改语文（今天有 2 节英语）",
+                "预览",
+                DateTime.Now,
+                DateTime.Now.AddMinutes(5),
                 [
                     new LessonCandidate(1, "英语", "上午第1节"),
                     new LessonCandidate(2, "英语", "上午第2节")
                 ],
-                Array.Empty<TiaokeCommand>(),
-                -1);
+                null,
+                null);
 
-            var window = new ManualPickWindow(request, "预览（不会改课表）", DateTime.Now.AddMinutes(10), _ => { });
+            var window = new ConfirmCapsuleWindow(_settings.CapsuleX, _settings.CapsuleY, (x, y) =>
+            {
+                _settings.CapsuleX = x;
+                _settings.CapsuleY = y;
+            });
+            window.Resolved += _ => { };
             window.Show();
-            window.Activate();
+            window.Present(request);
         }
         catch (Exception ex)
         {

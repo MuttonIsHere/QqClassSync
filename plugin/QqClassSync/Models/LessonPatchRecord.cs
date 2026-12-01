@@ -23,3 +23,17 @@ public sealed record LessonPatchRecord(
     public override string ToString() =>
         $"{Date:yyyy-MM-dd} 第{Lesson}节 {OriginalSubjectName}→{NewSubjectName}";
 }
+
+/// <summary>
+/// 某一天创建过的临时层记录：跨天撤销时要知道「这层是我建的」以及「原来这一天预定了哪张课表」。
+/// 恢复时把预定课表放回去，避免把学校临时排的特殊课表弄丢。
+/// </summary>
+/// <param name="Date">临时层绑定的日期。</param>
+/// <param name="OverlayId">临时层课表 GUID。</param>
+/// <param name="OriginalOrderedClassPlanId">创建前这一天原有的预定课表；没有则为 null。</param>
+/// <param name="CreatedAt">创建时间。</param>
+public sealed record OverlayRecord(
+    DateTime Date,
+    Guid OverlayId,
+    Guid? OriginalOrderedClassPlanId,
+    DateTime CreatedAt);

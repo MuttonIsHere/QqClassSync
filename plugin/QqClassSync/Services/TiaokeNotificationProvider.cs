@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
 using Avalonia.Threading;
+using ClassIsland.Core.Abstractions.Services;
 using ClassIsland.Core.Abstractions.Services.NotificationProviders;
 using ClassIsland.Core.Attributes;
 using ClassIsland.Core.Models.Notification;
+using ClassIsland.Shared.Enums;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using QqClassSync.Models;
@@ -30,6 +32,7 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
     private readonly TiaokeParser _parser;
     private readonly AiTiaokeParser _aiParser;
     private readonly TempClassPlanPatcher _patcher;
+    private readonly ILessonsService _lessonsService;
     private readonly ILogger<TiaokeNotificationProvider> _logger;
 
     private readonly object _lifecycleLock = new();
@@ -41,7 +44,15 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
     private string _pendingSource = "QQ";
     private PendingClarification? _pendingClarification;
     private Views.ManualPickWindow? _manualPickWindow;
+    private Views.ConfirmCapsuleWindow? _capsule;
     private bool _aiUnconfiguredLogged;
+    private string _currentSender = string.Empty;
+
+    /// <summary>上课/考试期间攒下的待确认请求，下课后按顺序弹。</summary>
+    private readonly List<ConfirmationRequest> _deferred = [];
+
+    /// <summary>胶囊正忙时排队的请求，处理完当前这条再弹。</summary>
+    private readonly List<ConfirmationRequest> _waiting = [];
 
     private sealed record PendingClarification(
         TiaokeClarification Request,
@@ -57,6 +68,7 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
         TiaokeParser parser,
         AiTiaokeParser aiParser,
         TempClassPlanPatcher patcher,
+        ILessonsService lessonsService,
         ILogger<TiaokeNotificationProvider> logger)
     {
         _settings = settings;
@@ -64,6 +76,7 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
         _parser = parser;
         _aiParser = aiParser;
         _patcher = patcher;
+        _lessonsService = lessonsService;
         _logger = logger;
 
         // AI 提示词里带上本校科目表（只含名称/简称/老师），把「道法」「电脑」这类说法归一。
@@ -110,6 +123,7 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
         }
 
         TiaokeLog.Info(_logger, "QQ 调课同步正在停止…");
+        CloseCapsule();
         await cts.CancelAsync();
         try
         {
@@ -141,6 +155,9 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
                 // 支持热更新配置：改了 Settings.json 无需重启 ClassIsland。
                 _settings.ReloadIfChanged();
 
+                // 上课/考试结束后，把攒下的确认请求放出来。
+                FlushDeferredIfReady();
+
                 if (!_settings.Enabled)
                 {
                     // 监听关闭时丢弃外部消息，避免重新开启后处理一堆过期指令。
@@ -155,7 +172,7 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
                     {
                         try
                         {
-                            await HandleTextAsync(external.Text, external.Source, cancellationToken);
+                            await HandleTextAsync(external.Text, external.Source, external.Source, cancellationToken);
                         }
                         catch (Exception ex)
                         {
@@ -220,7 +237,9 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
 
     private async Task HandleToastAsync(ToastSnapshot toast, CancellationToken cancellationToken)
     {
-        await HandleTextAsync(toast.FullText, "QQ", cancellationToken);
+        // QQ 的 Toast 通常把发送者放在第一个文本元素里。
+        var sender = toast.Texts.FirstOrDefault() ?? "QQ";
+        await HandleTextAsync(toast.FullText, "QQ", sender, cancellationToken);
     }
 
     /// <summary>
@@ -228,8 +247,11 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
     /// </summary>
     /// <param name="text">消息正文。</param>
     /// <param name="source">来源标签（QQ / 小橙看班 / …），用于提醒里标注来源。</param>
-    private async Task HandleTextAsync(string text, string source, CancellationToken cancellationToken)
+    /// <param name="sender">发送人（显示在胶囊上）。</param>
+    private async Task HandleTextAsync(string text, string source, string sender, CancellationToken cancellationToken)
     {
+        _currentSender = string.IsNullOrWhiteSpace(sender) ? source : sender;
+
         // 反问优先：老师回复「#确认 3」时，把候选节次填回原指令再执行。
         if (_pendingClarification is { } pendingClarification)
         {
@@ -253,6 +275,7 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
 
                 _pendingClarification = null;
                 CloseManualPick();
+                CloseCapsule();
                 TiaokeLog.Info(_logger, "老师确认节次：第 {Lesson} 节", chosenLesson);
                 await ApplyClarificationAsync(pendingClarification.Request, chosenLesson, pendingClarification.Source);
                 return;
@@ -285,6 +308,7 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
             {
                 _pendingClarification = null;
                 CloseManualPick();
+                CloseCapsule();
                 Show("需要确认节次", $"{Prefix(source)}已取消这次调课");
             }
 
@@ -365,18 +389,30 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
             return;
         }
 
-        // AI 解析的结果默认要先确认（防误判/防把闲聊当调课）：先挂起，等老师发「#确认」再由下面应用。
+        // AI 解析的结果默认要先确认（防误判/防把闲聊当调课）：先挂起，再交给胶囊。
         // 另外：模型自评置信度低或自报歧义时，即使设置里关了「发送前确认」，也必须确认一次。
         if (fromAi && (_settings.AiConfirmBeforeSend || parse.NeedsConfirmation))
         {
             _pendingCommands = commands;
             _pendingSource = source;
-            _pendingExpiresAt = DateTime.Now.AddMinutes(10);
+            _pendingExpiresAt = DateTime.Now.AddMinutes(5);
             var reason = parse.NeedsConfirmation && !string.IsNullOrWhiteSpace(parse.ConfirmationReason)
-                ? $"（{parse.ConfirmationReason}，请确认后再应用）"
+                ? $"（{parse.ConfirmationReason}）"
                 : string.Empty;
-            Show("AI 调课（待确认）",
-                $"{Prefix(source)}检测到批量调课：{Describe(commands)}。{reason}回复 #确认 应用全部，或回复 #放弃 取消（10 分钟内有效）");
+
+            var request = new ConfirmationRequest(
+                ConfirmationKind.Approval,
+                _currentSender,
+                $"检测到批量调课：{Describe(commands)}{reason}",
+                source,
+                DateTime.Now,
+                _pendingExpiresAt,
+                Array.Empty<LessonCandidate>(),
+                null,
+                commands,
+                UrgencyDetector.IsUrgent(text));
+
+            await PresentConfirmationAsync(request, cancellationToken);
             return;
         }
 
@@ -439,13 +475,31 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
             _pendingClarification = new PendingClarification(
                 clarification,
                 source,
-                DateTime.Now.AddMinutes(10));
+                DateTime.Now.AddMinutes(5));
 
-            // 大屏人工介入：把候选节次做成按钮，屏幕前的同学点一下就改。
-            // 窗口和 QQ 的「#确认 N」两条路都保留，谁先响应谁生效。
+            var body = $"检测到调课：{Describe(clarification.Commands)}";
+            var request = new ConfirmationRequest(
+                ConfirmationKind.Clarification,
+                _currentSender,
+                body,
+                source,
+                DateTime.Now,
+                DateTime.Now.AddMinutes(5),
+                clarification.Candidates,
+                clarification,
+                clarification.Commands,
+                UrgencyDetector.IsUrgent(clarification.Commands.FirstOrDefault()?.RawText));
+
+            // 悬浮胶囊优先；关掉胶囊再退回大屏选择框；都不行就文字反问。
+            if (_settings.CapsuleEnabled)
+            {
+                await PresentConfirmationAsync(request, cancellationToken);
+                return false;
+            }
+
             if (_settings.ScreenPickEnabled && await TryShowManualPickAsync(clarification, source))
             {
-                Show("调课待确认", $"{Prefix(source)}有 {clarification.Candidates.Count} 个候选节次，已在大屏弹出选择框（10 分钟内有效）");
+                Show("调课待确认", $"{Prefix(source)}有 {clarification.Candidates.Count} 个候选节次，已弹出选择框（5 分钟内有效）");
                 return false;
             }
 
@@ -473,11 +527,15 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
         var undoCommands = commands.Where(c => c.Kind == TiaokeCommandKind.Undo).ToList();
         if (undoCommands.Count > 0)
         {
-            var lessons = undoCommands.Where(c => c.Lesson > 0).Select(c => c.Lesson).Distinct().ToList();
-            var undoAll = undoCommands.Any(c => c.Lesson <= 0);
-            var undoOutcome = _patcher.UndoLessons(undoAll ? Array.Empty<int>() : lessons);
-            applied.AddRange(undoOutcome.Applied);
-            failures.AddRange(undoOutcome.Failures);
+            // 按日期分组：撤销「明天」的调课绝不能动今天。
+            foreach (var group in undoCommands.GroupBy(c => c.TargetDate?.Trim() ?? string.Empty))
+            {
+                var lessons = group.Where(c => c.Lesson > 0).Select(c => c.Lesson).Distinct().ToList();
+                var undoAll = group.Any(c => c.Lesson <= 0);
+                var undoOutcome = _patcher.UndoLessons(group.Key, undoAll ? Array.Empty<int>() : lessons);
+                applied.AddRange(undoOutcome.Applied);
+                failures.AddRange(undoOutcome.Failures);
+            }
         }
 
         var workCommands = commands.Where(c => c.Kind != TiaokeCommandKind.Undo).ToList();
@@ -507,10 +565,12 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
         if (DateTime.Now > _pendingExpiresAt)
         {
             _pendingCommands = null;
-            Show("调课待确认", "待确认的调课已过期（超过 10 分钟），请重新发送");
+            CloseCapsule();
+            Show("调课待确认", "待确认的调课已过期（超过 5 分钟），请重新发送");
             return;
         }
 
+        CloseCapsule();
         var applied = await ApplyCommandsAndNotifyAsync(commands, _pendingSource, cancellationToken);
         if (_pendingClarification is not null)
         {
@@ -522,6 +582,239 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
         if (applied || _pendingCommands is null)
         {
             _pendingCommands = null;
+        }
+    }
+
+    // ── 悬浮胶囊 + 防打扰队列 ─────────────────────────────────────────────
+
+    private ConfirmationRequest? _capsuleRequest;
+
+    /// <summary>
+    /// 需要确认时统一入口：上课/考试期间先排队，否则直接弹胶囊。
+    /// 紧急指令（马上/急事）无视静默，直接弹。
+    /// </summary>
+    private async Task PresentConfirmationAsync(ConfirmationRequest request, CancellationToken cancellationToken)
+    {
+        // 胶囊正忙：先排队，当前这条处理完再弹，避免覆盖掉上一条待确认。
+        if (!request.IsUrgent && _capsule is { HasPending: true })
+        {
+            _waiting.Add(request);
+            TiaokeLog.Info(_logger, "胶囊正忙，排队：{Body}（等待 {Count} 条）", request.Body, _waiting.Count);
+            return;
+        }
+
+        var quiet = request.IsUrgent ? null : GetQuietReason();
+        if (quiet is not null)
+        {
+            _deferred.Add(request);
+            TiaokeLog.Info(_logger,
+                "静默队列 +1（{Reason}）：{Body}；当前积压 {Count} 条",
+                quiet,
+                request.Body,
+                _deferred.Count);
+            return;
+        }
+
+        await ShowCapsuleAsync(request);
+    }
+
+    /// <summary>当前是否应该静默；返回原因（上课中/考试中），否则 null。</summary>
+    private string? GetQuietReason()
+    {
+        try
+        {
+            if (_settings.QuietDuringClass && _lessonsService.CurrentState == TimeState.OnClass)
+            {
+                return "上课中";
+            }
+
+            if (_settings.QuietDuringExam && ExamStateProbe.IsActive())
+            {
+                return "考试中";
+            }
+        }
+        catch (Exception ex)
+        {
+            // 状态读不到时按「不静默」处理，避免把调课永远压在队列里。
+            TiaokeLog.Warn(_logger, ex, "读取上课/考试状态失败");
+        }
+
+        return null;
+    }
+
+    /// <summary>每轮轮询检查：下课/考试结束后把积压的请求放出来。</summary>
+    private void FlushDeferredIfReady()
+    {
+        if (_deferred.Count == 0 || GetQuietReason() is not null)
+        {
+            return;
+        }
+
+        PopAndShowNext();
+    }
+
+    private void PopAndShowNext()
+    {
+        // 胶囊还在展示时不要抢内容。
+        if (_capsule is { HasPending: true })
+        {
+            return;
+        }
+
+        ConfirmationRequest? next = null;
+        if (_waiting.Count > 0)
+        {
+            next = _waiting[0];
+            _waiting.RemoveAt(0);
+            next = next with { PendingCount = _waiting.Count + _deferred.Count + 1 };
+        }
+        else if (_deferred.Count > 0 && GetQuietReason() is null)
+        {
+            next = _deferred[0];
+            _deferred.RemoveAt(0);
+            next = next with { PendingCount = _deferred.Count + 1 };
+        }
+
+        if (next is null)
+        {
+            return;
+        }
+
+        TiaokeLog.Info(_logger, "弹出下一条确认：{Body}（等待 {Waiting} / 静默 {Deferred}）", next.Body, _waiting.Count, _deferred.Count);
+        _ = ShowCapsuleAsync(next);
+    }
+
+    private async Task ShowCapsuleAsync(ConfirmationRequest request)
+    {
+        if (!_settings.CapsuleEnabled)
+        {
+            // 胶囊关掉时退回文字提醒，不打扰但也不静默。
+            Show("调课待确认", request.Body);
+            return;
+        }
+
+        try
+        {
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (_capsule is null)
+                {
+                    _capsule = new Views.ConfirmCapsuleWindow(
+                        _settings.CapsuleX,
+                        _settings.CapsuleY,
+                        SaveCapsulePosition);
+                    _capsule.Resolved += OnCapsuleResolved;
+                    _capsule.Show();
+                }
+
+                _capsuleRequest = request;
+                _capsule.Present(request);
+            });
+        }
+        catch (Exception ex)
+        {
+            TiaokeLog.Warn(_logger, ex, "悬浮胶囊显示失败，回退到文字提醒");
+            Show("调课待确认", request.Body);
+        }
+    }
+
+    private void SaveCapsulePosition(double x, double y)
+    {
+        _settings.CapsuleX = x;
+        _settings.CapsuleY = y;
+        try
+        {
+            _settings.Save();
+        }
+        catch
+        {
+            // 坐标存不下来不影响本次使用，下次回到默认位置。
+        }
+    }
+
+    private void OnCapsuleResolved(CapsuleChoice choice)
+    {
+        var request = _capsuleRequest;
+        _capsuleRequest = null;
+        if (request is null)
+        {
+            return;
+        }
+
+        if (!choice.Confirmed)
+        {
+            if (request.Kind == ConfirmationKind.Clarification)
+            {
+                _pendingClarification = null;
+            }
+            else
+            {
+                _pendingCommands = null;
+            }
+
+            TiaokeLog.Info(_logger, "胶囊：用户忽略本次调课");
+            Show("调课未执行", $"{Prefix(request.Source)}已在胶囊上忽略");
+            PopAndShowNext();
+            return;
+        }
+
+        TiaokeLog.Info(_logger, "胶囊确认执行：{Body}", request.Body);
+        if (request.Kind == ConfirmationKind.Clarification && request.Clarification is { } clarification)
+        {
+            _pendingClarification = null;
+            _ = ApplyClarificationAndReportAsync(clarification, choice.Lesson, request.Source);
+        }
+        else if (request.Commands is { } commands)
+        {
+            _pendingCommands = null;
+            _ = ApplyCommandsAndReportAsync(commands, request.Source);
+        }
+
+        PopAndShowNext();
+    }
+
+    private async Task ApplyCommandsAndReportAsync(IReadOnlyList<TiaokeCommand> commands, string source)
+    {
+        try
+        {
+            await ApplyCommandsAndNotifyAsync(commands, source, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            TiaokeLog.Warn(_logger, ex, "胶囊确认后执行失败");
+            Show("调课失败", $"{Prefix(source)}执行调课时出错（{ex.GetType().Name}），详情见 ClassIsland 日志");
+        }
+    }
+
+    private void CloseCapsule()
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            CloseCapsuleOnUiThread();
+            return;
+        }
+
+        Dispatcher.UIThread.Post(CloseCapsuleOnUiThread);
+    }
+
+    private void CloseCapsuleOnUiThread()
+    {
+        var capsule = _capsule;
+        _capsule = null;
+        _capsuleRequest = null;
+        if (capsule is null)
+        {
+            return;
+        }
+
+        capsule.Resolved -= OnCapsuleResolved;
+        try
+        {
+            capsule.CloseForGood();
+        }
+        catch
+        {
+            // 已经关掉了就忽略。
         }
     }
 

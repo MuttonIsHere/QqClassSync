@@ -80,12 +80,10 @@ public static class LessonDisambiguator
 
         var targetTime = FirstNonEmpty(command.TargetTime, command.DayPart);
 
-        if (targetTime.Contains("明天", StringComparison.Ordinal)
-            || targetTime.Contains("后天", StringComparison.Ordinal)
-            || targetTime.Contains("昨天", StringComparison.Ordinal)
-            || targetTime.Contains("下周", StringComparison.Ordinal))
+        // 日期由执行层按 TargetDate 处理，这里只保留时段（「明天下午」→「下午」）。
+        if (targetTime.Length > 0 && RelativeDateResolver.Extract(targetTime) is { } dateToken)
         {
-            return LessonDisambiguation.Fail("只支持今天的调课，明天/后天/昨天的课表无法在这里修改");
+            targetTime = targetTime.Replace(dateToken, string.Empty, StringComparison.Ordinal).Trim();
         }
 
         // AI 没把「下午」填进 TargetTime 时，从原句里补一次；但一句话里出现多个时段就不猜。
