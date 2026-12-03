@@ -4,16 +4,22 @@
 #   .\check-state.ps1              # 打一份快照：进程 / 插件 / 设置 / 最近日志 / 临时层状态
 #   .\check-state.ps1 -Follow      # 实时跟踪日志里和调课相关的行（Ctrl+C 退出）
 #
-# 说明：ClassIsland 安装目录默认取本机路径，可用 -ClassIslandRoot 覆盖。
+# 说明：ClassIsland 安装目录默认读环境变量 CLASSISLAND_ROOT，也可用 -ClassIslandRoot 覆盖。
+#       仓库内不写死任何本机路径；现场检查时显式指定即可。
 
 [CmdletBinding()]
 param(
-    [string] $ClassIslandRoot = 'C:\Users\36896\Desktop\old\ClassIsland_windows_x64_selfContained_folder_2.0.0.2_2',
+    [string] $ClassIslandRoot = $env:CLASSISLAND_ROOT,
     [switch] $Follow
 )
 
 $ErrorActionPreference = 'Continue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+if ([string]::IsNullOrWhiteSpace($ClassIslandRoot)) {
+    Write-Host '未指定 ClassIsland 安装目录：请用 -ClassIslandRoot 传入，或设置环境变量 CLASSISLAND_ROOT。' -ForegroundColor Red
+    exit 1
+}
 
 if (-not (Test-Path -LiteralPath $ClassIslandRoot)) {
     Write-Host "找不到 ClassIsland 安装目录：$ClassIslandRoot" -ForegroundColor Red

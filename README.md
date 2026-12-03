@@ -54,7 +54,7 @@ dotnet run --project qq-sync/spike/QqNotifyProbe -- 40
 **坑与规律**
 
 1. `RequestAccessAsync` 必须在 UI 线程调用（STA + 消息泵；插件里走 Avalonia `Dispatcher.UIThread`）。
-2. 权限按「可执行文件所在目录」记忆：在 `Documents\deepseek-harness\default-workspace` 下运行曾被判 `Denied`，
+2. 权限按「可执行文件所在目录」记忆：在某个开发工作目录下运行曾被判 `Denied`，
    同一 exe 复制到 `%TEMP%`、桌面、ClassIsland 应用目录均 `Allowed`。插件部署在 ClassIsland 应用目录，不受影响。
 3. QQ Toast 的文本结构：`text[0]` = 群名，`text[1]` = 「发送者：内容」。
 

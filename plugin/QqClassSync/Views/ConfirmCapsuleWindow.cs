@@ -1,11 +1,14 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Shapes;
 using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using QqClassSync.Models;
 using QqClassSync.Services;
 
@@ -19,6 +22,7 @@ namespace QqClassSync.Views;
 ///   - 无边框、置顶、透明背景、圆角；按住卡片可拖动，坐标由调用方持久化；
 ///   - **不抢焦点**（ShowActivated=false，且从不调用 Activate），不打断老师正在用的软件；
 ///   - 全部用代码绘制，不引入图片资源；展开/收起用 16ms 定时器做轻量动画；
+///   - 坐标一律按「工作区（排除任务栏）+ DPI 缩放」钳制，绝不能飞出屏幕；
 ///   - 5 分钟无人处理自动收起并作废，由调用方决定是否重新排下一单。
 /// </summary>
 public sealed class ConfirmCapsuleWindow : Window
@@ -27,6 +31,7 @@ public sealed class ConfirmCapsuleWindow : Window
     private const double ExpandedWidth = 340;
     private const double CapsuleMinHeight = 104;
     private const double HistoryWidth = 300;
+    private const double MarginDip = 16;
 
     private readonly Border _shell;
     private readonly Grid _idleRoot;
@@ -41,12 +46,18 @@ public sealed class ConfirmCapsuleWindow : Window
 
     private readonly DispatcherTimer _animTimer;
     private readonly DispatcherTimer _tickTimer;
+    private readonly DispatcherTimer _dragSaveTimer;
     private readonly Action<double, double>? _onMoved;
     private readonly Func<IReadOnlyList<LessonPatchRecord>>? _historyProvider;
     private readonly Popup _historyPopup;
     private readonly StackPanel _historyList;
     private PixelPoint _pressPosition;
     private DateTime _lastHistoryToggleUtc = DateTime.MinValue;
+    private DateTime _suppressClickUntilUtc = DateTime.MinValue;
+    private double _savedX = -1;
+    private double _savedY = -1;
+    private bool _userDragged;
+    private bool _applyingClamp;
 
     private ConfirmationRequest? _request;
     private bool _expanded;
@@ -70,6 +81,8 @@ public sealed class ConfirmCapsuleWindow : Window
     {
         _onMoved = onMoved;
         _historyProvider = historyProvider;
+        _savedX = savedX;
+        _savedY = savedY;
 
         SystemDecorations = SystemDecorations.None;
         Topmost = true;
@@ -216,53 +229,15 @@ public sealed class ConfirmCapsuleWindow : Window
 
         Content = _shell;
 
-        // 拖动：按在非按钮区域即可拖；松开时回写坐标。没移动就当作「点开历史」。
-        _shell.PointerPressed += (_, e) =>
-        {
-            if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
-            {
-                return;
-            }
-
-            _pressPosition = Position;
-            if (_historyPopup.IsOpen)
-            {
-                _historyPopup.Close();
-            }
-
-            try
-            {
-                BeginMoveDrag(e);
-            }
-            catch
-            {
-                // 某些窗口管理器不支持拖动，忽略即可。
-            }
-        };
-        _shell.PointerReleased += (_, _) =>
-        {
-            if (Position != _pressPosition)
-            {
-                SavePosition();
-                return;
-            }
-
-            if (!_expanded)
-            {
-                ToggleHistory();
-            }
-        };
-
-        // 兜底：某些平台拖动会吞掉 PointerReleased，Tapped 仍能拿到「单击」。
-        _idleRoot.Tapped += (_, e) =>
-        {
-            if (!_expanded)
-            {
-                ToggleHistory();
-            }
-
-            e.Handled = true;
-        };
+        // 拖动：用 AddHandler(handledEventsToo: true) 把被子控件（按钮 / 文本 / 圆点）
+        // 吃掉或标记 Handled 的指针事件捞回根节点，否则胶囊会「焊死」在屏幕上。
+        // 旧版用普通 += 订阅，子控件一旦把 e.Handled 置 true 就收不到事件，拖不动。
+        _shell.AddHandler(InputElement.PointerPressedEvent, OnRootPointerPressed,
+            RoutingStrategies.Bubble, handledEventsToo: true);
+        _shell.AddHandler(InputElement.PointerReleasedEvent, OnRootPointerReleased,
+            RoutingStrategies.Bubble, handledEventsToo: true);
+        _shell.AddHandler(InputElement.TappedEvent, OnRootTapped,
+            RoutingStrategies.Bubble, handledEventsToo: true);
 
         _animTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
         _animTimer.Tick += (_, _) => OnAnimationTick();
@@ -270,9 +245,38 @@ public sealed class ConfirmCapsuleWindow : Window
         _tickTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _tickTimer.Tick += (_, _) => OnSecondTick();
 
+        // 系统级窗口拖动（BeginMoveDrag → WM_NCLBUTTONDOWN 模态循环）会吃掉鼠标松开事件，
+        // 且 BeginMoveDrag 在部分平台是异步返回、返回时 Position 还没变。旧版把 FinishDrag()
+        // 紧跟在 BeginMoveDrag 后面，会被 `Position == _pressPosition` 直接短路，导致
+        // 拖完既不钳制也不落盘。改为监听 PositionChanged + 去抖，位置稳定后再统一处理。
+        _dragSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(220) };
+        _dragSaveTimer.Tick += (_, _) =>
+        {
+            _dragSaveTimer.Stop();
+            if (_animTimer.IsEnabled)
+            {
+                // 展开/收起动画期间尺寸在变，等动画结束再结算，避免把中间帧存成最终坐标。
+                _dragSaveTimer.Start();
+                return;
+            }
+
+            FinishDrag();
+        };
+        PositionChanged += (_, _) =>
+        {
+            if (_applyingClamp || _animTimer.IsEnabled)
+            {
+                return;
+            }
+
+            _dragSaveTimer.Stop();
+            _dragSaveTimer.Start();
+        };
+
         Opened += (_, _) =>
         {
-            ApplySavedPosition(savedX, savedY);
+            // 打开时才取屏幕：此时 Screens / Scaling 已经就绪，且能拿到宿主主窗口所在屏。
+            ClampToScreen(useSaved: true);
             _tickTimer.Start();
         };
     }
@@ -344,11 +348,11 @@ public sealed class ConfirmCapsuleWindow : Window
 
         BuildHistory();
 
-        // 靠近屏幕右边缘时往左弹，避免卡片跑到屏幕外。
-        var screen = Screens.Primary;
-        var dotX = Position.X + CollapsedSize / 2.0;
-        _historyPopup.Placement = screen is not null
-                                  && dotX > screen.WorkingArea.X + screen.WorkingArea.Width * 0.6
+        // 靠近屏幕右边缘时往左弹，避免卡片跑到屏幕外。取宿主主窗口所在屏，别用 Screens.Primary 猜。
+        var area = ResolveScreen();
+        var dotX = Position.X + Width * (area?.Scaling ?? 1.0) / 2.0;
+        _historyPopup.Placement = area is not null
+                                  && dotX > area.Value.X + area.Value.Width * 0.6
             ? PlacementMode.Left
             : PlacementMode.Right;
         _historyPopup.Open();
@@ -634,6 +638,9 @@ public sealed class ConfirmCapsuleWindow : Window
 
         Width = _animFromWidth + (_animToWidth - _animFromWidth) * eased;
         Height = _animFromHeight + (_animToHeight - _animFromHeight) * eased;
+        // 胶囊从小圆点展开成 340x200 时尺寸会变大，每一帧都重新钳制，
+        // 保证任何时刻窗口右/下边缘都不会越过工作区。
+        ClampToScreen();
         _cardRoot.Opacity = _animatingExpand ? Math.Clamp(t * 2, 0, 1) : Math.Clamp(1 - t * 3, 0, 1);
 
         if (t < 1)
@@ -660,43 +667,237 @@ public sealed class ConfirmCapsuleWindow : Window
         return 1 + c3 * Math.Pow(t - 1, 3) + c1 * Math.Pow(t - 1, 2);
     }
 
-    private void ApplySavedPosition(double x, double y)
+    /// <summary>
+    /// 取「宿主主窗口所在的屏幕工作区」，而不是 Screens.All.FirstOrDefault() 里某个未知虚拟屏。
+    /// 优先级：宿主主窗口 → 胶囊自身当前位置 → Primary → All 兜底。
+    /// 只返回纯值类型，不显式引用 Avalonia 的 Screen 类型名（各版本命名空间不一致）。
+    /// </summary>
+    private ScreenWorkArea? ResolveScreen()
     {
-        var screen = Screens.Primary ?? Screens.All.FirstOrDefault();
-        if (screen is null)
+        var screens = Screens;
+        if (screens is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            var main = (Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime)?.MainWindow;
+            if (main is not null)
+            {
+                var s = screens.ScreenFromPoint(new PixelPoint(main.Position.X + 1, main.Position.Y + 1));
+                if (s is not null)
+                {
+                    var a = s.WorkingArea;
+                    return new ScreenWorkArea(a.X, a.Y, a.Width, a.Height, s.Scaling);
+                }
+            }
+        }
+        catch
+        {
+            // 宿主还没准备好主窗口时继续走兜底。
+        }
+
+        try
+        {
+            var s = screens.ScreenFromPoint(Position);
+            if (s is not null)
+            {
+                var a = s.WorkingArea;
+                return new ScreenWorkArea(a.X, a.Y, a.Width, a.Height, s.Scaling);
+            }
+        }
+        catch
+        {
+            // 忽略，继续兜底。
+        }
+
+        try
+        {
+            var s = screens.Primary ?? screens.All.FirstOrDefault();
+            if (s is not null)
+            {
+                var a = s.WorkingArea;
+                return new ScreenWorkArea(a.X, a.Y, a.Width, a.Height, s.Scaling);
+            }
+        }
+        catch
+        {
+            // 兜底也失败时返回 null，窗口保持系统默认位置。
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// 把窗口左上角钳制在当前屏幕工作区内（WorkingArea 已排除任务栏）。
+    /// 窗口宽高是 DIP，工作区与 Position 是物理像素，缩放由 Screen.Scaling 换算。
+    /// useSaved=true 时优先读取配置里上次拖拽的 X/Y，并同样钳制。
+    /// </summary>
+    private void ClampToScreen(bool useSaved = false)
+    {
+        var area = ResolveScreen();
+        if (area is null || area.Value.Width <= 0 || area.Value.Height <= 0)
         {
             return;
         }
 
-        var area = screen.WorkingArea;
-        if (x >= 0 && y >= 0
-            && x < area.Right - 40
-            && y < area.Bottom - 40)
+        var desiredX = useSaved ? CapsulePositionCalculator.FromSaved(_savedX) : Position.X;
+        var desiredY = useSaved ? CapsulePositionCalculator.FromSaved(_savedY) : Position.Y;
+
+        var point = CapsulePositionCalculator.Clamp(
+            area.Value,
+            Width,
+            Height,
+            MarginDip,
+            desiredX,
+            desiredY);
+
+        if (point.X != Position.X || point.Y != Position.Y)
         {
-            Position = new PixelPoint((int)x, (int)y);
+            // 钳制本身也会改 Position，别让它反过来触发「用户拖动」的去抖结算。
+            _applyingClamp = true;
+            try
+            {
+                Position = new PixelPoint(point.X, point.Y);
+            }
+            finally
+            {
+                _applyingClamp = false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 根节点用 handledEventsToo 捞回指针事件：子控件把 e.Handled 置 true 也照样能拖。
+    /// BeginMoveDrag 在 Windows 上会进入系统模态移动循环，鼠标松开事件被系统消费，
+    /// 因此这里不结算坐标，统一交给 PositionChanged 去抖（见 _dragSaveTimer）和
+    /// PointerReleased 兜底。
+    /// </summary>
+    private void OnRootPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+        {
             return;
         }
 
-        // 默认停在右下角，不挡板书区域。
-        Position = new PixelPoint(
-            area.Right - (int)CollapsedSize - 24,
-            area.Bottom - (int)CollapsedSize - 48);
+        // 按钮 / 关闭叉 / 输入类控件优先响应点击，避免一点按钮就把窗口拖走。
+        if (IsInsideInteractiveChild(e.Source))
+        {
+            _suppressClickUntilUtc = DateTime.UtcNow.AddMilliseconds(300);
+            return;
+        }
+
+        _pressPosition = Position;
+        _userDragged = true;
+        if (_historyPopup.IsOpen)
+        {
+            _historyPopup.Close();
+        }
+
+        try
+        {
+            BeginMoveDrag(e);
+        }
+        catch
+        {
+            // 某些平台 BeginMoveDrag 会立即返回或抛错；位置变化由 PositionChanged 兜底，
+            // PointerReleased 能收到时也会补一次钳制。
+        }
+    }
+
+    private void OnRootPointerReleased(object? sender, PointerReleasedEventArgs e)
+    {
+        if (Position != _pressPosition)
+        {
+            // 系统拖动循环若把松开事件漏了回来，这里立即拉回工作区；
+            // 落盘由 PositionChanged 去抖统一负责，避免重复写配置。
+            ClampToScreen();
+            _suppressClickUntilUtc = DateTime.UtcNow.AddMilliseconds(300);
+            return;
+        }
+
+        _userDragged = false;
+        if (DateTime.UtcNow < _suppressClickUntilUtc || _expanded)
+        {
+            return;
+        }
+
+        ToggleHistory();
+    }
+
+    private void OnRootTapped(object? sender, TappedEventArgs e)
+    {
+        if (IsInsideInteractiveChild(e.Source))
+        {
+            e.Handled = true;
+            return;
+        }
+
+        if (DateTime.UtcNow >= _suppressClickUntilUtc)
+        {
+            _userDragged = false;
+            if (!_expanded)
+            {
+                ToggleHistory();
+            }
+        }
+
+        e.Handled = true;
+    }
+
+    /// <summary>位置稳定后：先拉回工作区，再把新坐标写回配置文件。</summary>
+    private void FinishDrag()
+    {
+        if (_applyingClamp || _animTimer.IsEnabled)
+        {
+            return;
+        }
+
+        ClampToScreen();
+        if (!_userDragged)
+        {
+            return;
+        }
+
+        _userDragged = false;
+        SavePosition();
+        _suppressClickUntilUtc = DateTime.UtcNow.AddMilliseconds(300);
+    }
+
+    private bool IsInsideInteractiveChild(object? source)
+    {
+        if (source is not Visual visual)
+        {
+            return false;
+        }
+
+        for (var current = visual; current is not null; current = current.GetVisualParent())
+        {
+            if (current is Button or TextBox or ScrollViewer || ReferenceEquals(current, _closeText))
+            {
+                return true;
+            }
+
+            if (current is Window)
+            {
+                break;
+            }
+        }
+
+        return false;
     }
 
     private void SavePosition()
     {
-        if (_onMoved is null)
-        {
-            return;
-        }
-
-        _onMoved(Position.X, Position.Y);
+        _onMoved?.Invoke(Position.X, Position.Y);
     }
 
     protected override void OnClosed(EventArgs e)
     {
         _tickTimer.Stop();
         _animTimer.Stop();
+        _dragSaveTimer.Stop();
         base.OnClosed(e);
     }
 }

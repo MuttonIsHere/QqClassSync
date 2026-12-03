@@ -91,6 +91,10 @@ internal static class Program
         _failed += HistoryTests.Run();
 
         Console.WriteLine();
+        Console.WriteLine("=== 悬浮胶囊坐标钳制（DPI / 工作区 / 多屏） ===");
+        _failed += CapsulePositionTests.Run();
+
+        Console.WriteLine();
         Console.WriteLine("=== AI HTTP 调用（本地假服务器） ===");
         _failed += AiHttpIntegrationTests.Run();
 

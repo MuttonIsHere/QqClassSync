@@ -235,6 +235,14 @@ public partial class TiaokeSettingsPage : SettingsPageBase
             {
                 _settings.CapsuleX = x;
                 _settings.CapsuleY = y;
+                try
+                {
+                    _settings.Save();
+                }
+                catch
+                {
+                    // 预览时写盘失败不影响本次拖动，下一次启动会回到默认位置。
+                }
             }, () => Array.Empty<LessonPatchRecord>());
             window.Resolved += _ => { };
             window.Show();

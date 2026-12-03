@@ -1,0 +1,78 @@
+using QqClassSync.Services;
+
+namespace QqSync.Tests;
+
+/// <summary>
+/// 悬浮胶囊坐标钳制：把物理像素 / DIP / 缩放 / 多屏负坐标 / 旧配置越界全部钉死。
+/// </summary>
+internal static class CapsulePositionTests
+{
+    private static int _failed;
+
+    internal static int Run()
+    {
+        _failed = 0;
+
+        // 100% 缩放：工作区 1920x1040（任务栏已排除），圆点 46x46 DIP，边距 16。
+        var full = new ScreenWorkArea(0, 0, 1920, 1040, 1.0);
+        Check("1x 默认停靠右下角", CapsulePositionCalculator.Clamp(full, 46, 46),
+            new ScreenPoint(1920 - 46 - 16, 1040 - 46 - 16));
+
+        // 150% 缩放：物理 2880x1560，窗口物理宽 = 46*1.5 = 69，边距 = 16*1.5 = 24。
+        var hidpi = new ScreenWorkArea(0, 0, 2880, 1560, 1.5);
+        Check("1.5x 默认停靠右下角", CapsulePositionCalculator.Clamp(hidpi, 46, 46),
+            new ScreenPoint(2880 - 69 - 24, 1560 - 69 - 24));
+
+        // 展开态 340x200 DIP @1.5 = 510x300 物理，必须整体留在工作区内。
+        Check("1.5x 展开卡片不越界", CapsulePositionCalculator.Clamp(hidpi, 340, 200),
+            new ScreenPoint(2880 - 510 - 24, 1560 - 300 - 24));
+
+        // 旧配置越界（换过分辨率 / 显示器）→ 拉回右下角内侧。
+        Check("保存值越界被钳制", CapsulePositionCalculator.Clamp(full, 46, 46, 16, 5000, 3000),
+            new ScreenPoint(1920 - 46 - 16, 1040 - 46 - 16));
+
+        // 合法保存值原样保留，不再自己瞎算位置。
+        Check("保存值合法原样保留", CapsulePositionCalculator.Clamp(full, 46, 46, 16, 320, 260),
+            new ScreenPoint(320, 260));
+
+        // -1 哨兵 = 从未拖动过，回默认。
+        Check("-1 哨兵回默认", CapsulePositionCalculator.Clamp(full, 46, 46, 16, -1, -1),
+            new ScreenPoint(1920 - 46 - 16, 1040 - 46 - 16));
+
+        // 多屏：左侧副屏 X 为负，默认停靠仍在该屏工作区内。
+        var left = new ScreenWorkArea(-1920, 0, 1920, 1040, 1.0);
+        Check("负坐标屏默认停靠", CapsulePositionCalculator.Clamp(left, 46, 46),
+            new ScreenPoint(-1920 + 1920 - 46 - 16, 1040 - 46 - 16));
+        Check("负坐标保存值保留", CapsulePositionCalculator.Clamp(left, 46, 46, 16, -1500, 200),
+            new ScreenPoint(-1500, 200));
+        Check("负坐标越界被拉回", CapsulePositionCalculator.Clamp(left, 46, 46, 16, 9999, 200),
+            new ScreenPoint(-1920 + 1920 - 46 - 16, 200));
+
+        // 窗口比工作区还大：至少左上角可见，绝不飞出去。
+        var tiny = new ScreenWorkArea(0, 0, 100, 80, 1.0);
+        Check("窗口大于工作区", CapsulePositionCalculator.Clamp(tiny, 340, 200),
+            new ScreenPoint(16, 16));
+
+        // 异常缩放回退到 1.0。
+        var badScale = new ScreenWorkArea(0, 0, 1920, 1040, double.NaN);
+        Check("异常缩放回退 1.0", CapsulePositionCalculator.Clamp(badScale, 46, 46),
+            new ScreenPoint(1920 - 46 - 16, 1040 - 46 - 16));
+
+        // 配置哨兵转换。
+        Check("FromSaved(-1) = null", CapsulePositionCalculator.FromSaved(-1) is null, true);
+        Check("FromSaved(-1500) 保留", CapsulePositionCalculator.FromSaved(-1500), -1500d);
+        Check("FromSaved(NaN) = null", CapsulePositionCalculator.FromSaved(double.NaN) is null, true);
+
+        return _failed;
+    }
+
+    private static void Check(string name, object actual, object expected)
+    {
+        var ok = Equals(actual, expected);
+        Console.WriteLine($"  [{(ok ? "PASS" : "FAIL")}] {name} => {actual}（期望 {expected}）");
+        if (!ok)
+        {
+            _failed++;
+        }
+    }
+}
