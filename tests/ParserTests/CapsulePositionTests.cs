@@ -63,6 +63,63 @@ internal static class CapsulePositionTests
         Check("FromSaved(-1500) 保留", CapsulePositionCalculator.FromSaved(-1500), -1500d);
         Check("FromSaved(NaN) = null", CapsulePositionCalculator.FromSaved(double.NaN) is null, true);
 
+        // ── 边缘吸附（贴边并隐藏一半）──
+        // 工作区 1920x1040 @1.0，球 60x60 DIP，边距 12，阈值 50：
+        // left=12 top=12 right=1848 bottom=968，halfW=halfH=30。
+        // 左边缘：x=40 → 40-12=28 ≤ 50，贴边隐藏一半 → 0-30 = -30。
+        Check("左边缘吸附隐藏一半",
+            CapsulePositionCalculator.SnapToEdgeHalfHidden(full, 60, 60, 12, 50, 40, 500),
+            new ScreenPoint(-30, 500));
+
+        // 右边缘：x=1840 → 1848-1840=8 ≤ 50 → 1920-30 = 1890。
+        Check("右边缘吸附隐藏一半",
+            CapsulePositionCalculator.SnapToEdgeHalfHidden(full, 60, 60, 12, 50, 1840, 500),
+            new ScreenPoint(1890, 500));
+
+        // 上边缘：y=40 → 28 ≤ 50 → 0-30 = -30。
+        Check("上边缘吸附隐藏一半",
+            CapsulePositionCalculator.SnapToEdgeHalfHidden(full, 60, 60, 12, 50, 500, 40),
+            new ScreenPoint(500, -30));
+
+        // 下边缘：y=960 → 968-960=8 ≤ 50 → 1040-30 = 1010。
+        Check("下边缘吸附隐藏一半",
+            CapsulePositionCalculator.SnapToEdgeHalfHidden(full, 60, 60, 12, 50, 500, 960),
+            new ScreenPoint(500, 1010));
+
+        // 屏幕中部：不吸附，原样返回。
+        Check("中部不吸附",
+            CapsulePositionCalculator.SnapToEdgeHalfHidden(full, 60, 60, 12, 50, 500, 500),
+            new ScreenPoint(500, 500));
+
+        // 阈值边界：距离正好 50 → 吸附；51 → 不吸附。
+        Check("阈值内(50)吸附",
+            CapsulePositionCalculator.SnapToEdgeHalfHidden(full, 60, 60, 12, 50, 62, 500),
+            new ScreenPoint(-30, 500));
+        Check("阈值外(51)不吸附",
+            CapsulePositionCalculator.SnapToEdgeHalfHidden(full, 60, 60, 12, 50, 63, 500),
+            new ScreenPoint(63, 500));
+
+        // 1.5x：球 60 DIP = 90 物理，边距 18，阈值 75，halfW 45；x=90 → 90-18=72 ≤ 75 → 0-45 = -45。
+        Check("1.5x 左边缘吸附",
+            CapsulePositionCalculator.SnapToEdgeHalfHidden(hidpi, 60, 60, 12, 50, 90, 800),
+            new ScreenPoint(-45, 800));
+
+        // 越界输入先钳制到 1848（右边缘内），再判定为靠近右边缘 → 1890。
+        Check("越界输入先钳制再吸附",
+            CapsulePositionCalculator.SnapToEdgeHalfHidden(full, 60, 60, 12, 50, 5000, 500),
+            new ScreenPoint(1890, 500));
+
+        // 多屏负坐标：左侧副屏左边 -1920，贴左边缘隐藏一半 → -1920-30 = -1950。
+        Check("负坐标屏左边缘吸附",
+            CapsulePositionCalculator.SnapToEdgeHalfHidden(left, 60, 60, 12, 50, -1890, 500),
+            new ScreenPoint(-1950, 500));
+
+        // 手动拖拽位移换算：起点窗口(100,100)、起点指针(500,400)、当前指针(560,430) → 窗口(160,130)。
+        Check("手动拖拽位移换算",
+            CapsulePositionCalculator.DragTo(
+                new ScreenPoint(100, 100), new ScreenPoint(500, 400), new ScreenPoint(560, 430)),
+            new ScreenPoint(160, 130));
+
         return _failed;
     }
 

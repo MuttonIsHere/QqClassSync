@@ -15,60 +15,66 @@ using QqClassSync.Services;
 namespace QqClassSync.Views;
 
 /// <summary>
-/// 桌面悬浮胶囊：闲置时是一个半透明小圆点，有调课要确认时展开成小卡片；
-/// 点击小圆点弹出「最近调课」历史面板（Popup），可复制老师原话。
+/// 悬浮球「调课中枢」：
+///   - 平时是一个安静的小球，待确认时右上角亮红色数字角标；
+///   - 点球（或触摸）弹出 Popup 面板：待确认指令 + 超大按钮 + 最近调课历史；
+///   - 拖动支持鼠标与触摸：鼠标走系统 BeginMoveDrag，触摸走指针捕获 + 屏幕坐标位移；
+///   - 松手靠近屏幕边缘时吸附并把球隐藏一半，避免挡着大屏。
 ///
 /// 设计约束：
-///   - 无边框、置顶、透明背景、圆角；按住卡片可拖动，坐标由调用方持久化；
-///   - **不抢焦点**（ShowActivated=false，且从不调用 Activate），不打断老师正在用的软件；
-///   - 全部用代码绘制，不引入图片资源；展开/收起用 16ms 定时器做轻量动画；
-///   - 坐标一律按「工作区（排除任务栏）+ DPI 缩放」钳制，绝不能飞出屏幕；
-///   - 5 分钟无人处理自动收起并作废，由调用方决定是否重新排下一单。
+///   - 无边框、透明背景、置顶；**不抢焦点**（ShowActivated=false，从不调用 Activate）；
+///   - 窗口尺寸固定为小球，不做窗口变形——所有内容都在 Popup 里，坐标与钳制逻辑因此稳定；
+///   - 全部用代码绘制，不引入图片资源；
+///   - 坐标一律按「工作区（排除任务栏）+ DPI 缩放」钳制。
 /// </summary>
 public sealed class ConfirmCapsuleWindow : Window
 {
-    private const double CollapsedSize = 46;
-    private const double ExpandedWidth = 340;
-    private const double CapsuleMinHeight = 104;
-    private const double HistoryWidth = 300;
-    private const double MarginDip = 16;
+    /// <summary>窗口边长（DIP）。比球体大一圈，给角标和投影留位置。</summary>
+    private const double WindowSize = 60;
+    private const double BallSize = 54;
+    private const double BadgeSize = 20;
+    private const double PanelWidth = 320;
+    private const double MinTouchTarget = 44;
+    private const double MarginDip = 12;
+    private const double SnapThresholdDip = 50;
 
     private readonly Border _shell;
-    private readonly Grid _idleRoot;
-    private readonly Border _cardRoot;
-    private readonly StackPanel _cardContent;
-    private readonly TextBlock _headerText;
-    private readonly TextBlock _bodyText;
-    private readonly TextBlock _pendingText;
-    private readonly TextBlock _hintText;
-    private readonly StackPanel _buttons;
-    private readonly TextBlock _closeText;
+    private readonly Grid _ballRoot;
+    private readonly Border _badge;
+    private readonly TextBlock _badgeText;
 
-    private readonly DispatcherTimer _animTimer;
+    private readonly Popup _panelPopup;
+    private readonly Border _panelBorder;
+    private readonly StackPanel _panelStack;
+    private readonly Border _pendingSection;
+    private readonly TextBlock _pendingTitle;
+    private readonly TextBlock _pendingBody;
+    private readonly TextBlock _pendingHint;
+    private readonly StackPanel _pendingButtons;
+    private readonly StackPanel _historyList;
+
     private readonly DispatcherTimer _tickTimer;
     private readonly DispatcherTimer _dragSaveTimer;
+    private readonly DispatcherTimer _settleTimer;
     private readonly Action<double, double>? _onMoved;
     private readonly Func<IReadOnlyList<LessonPatchRecord>>? _historyProvider;
-    private readonly Popup _historyPopup;
-    private readonly StackPanel _historyList;
+
     private PixelPoint _pressPosition;
-    private DateTime _lastHistoryToggleUtc = DateTime.MinValue;
+    private DateTime _lastPanelToggleUtc = DateTime.MinValue;
     private DateTime _suppressClickUntilUtc = DateTime.MinValue;
     private double _savedX = -1;
     private double _savedY = -1;
     private bool _userDragged;
     private bool _applyingClamp;
 
+    // 触摸 / 笔的手动拖拽状态
+    private bool _manualDragActive;
+    private double _dragScale = 1.0;
+    private ScreenPoint _manualDragStartWindow;
+    private ScreenPoint _manualDragStartPointer;
+
     private ConfirmationRequest? _request;
-    private bool _expanded;
     private bool _resolved;
-    private bool _closingForGood;
-    private double _animFromWidth = CollapsedSize;
-    private double _animFromHeight = CollapsedSize;
-    private double _animToWidth = CollapsedSize;
-    private double _animToHeight = CollapsedSize;
-    private double _animElapsed;
-    private const double AnimDurationMs = 220;
 
     /// <summary>用户做出选择时触发；取消/超时传入 Confirmed=false。</summary>
     public event Action<CapsuleChoice>? Resolved;
@@ -91,180 +97,228 @@ public sealed class ConfirmCapsuleWindow : Window
         CanResize = false;
         Focusable = false;
         Background = Brushes.Transparent;
-        TransparencyLevelHint = [WindowTransparencyLevel.Transparent];
-        Width = CollapsedSize;
-        Height = CollapsedSize;
+        TransparencyLevelHint =
+        [
+            WindowTransparencyLevel.Transparent,
+            WindowTransparencyLevel.Blur,
+            WindowTransparencyLevel.None,
+        ];
+        Width = WindowSize;
+        Height = WindowSize;
         WindowStartupLocation = WindowStartupLocation.Manual;
         Title = "QQ 调课同步";
 
-        // ── 闲置态：半透明圆点 ──
-        _idleRoot = new Grid
+        // ── 球体：投影 + 渐变球身 + 描边 + 高光 + 图标 ──
+        var ballShadow = new Ellipse
         {
+            Width = BallSize,
+            Height = BallSize,
+            Fill = new SolidColorBrush(Color.Parse("#38000000")),
+            RenderTransform = new TranslateTransform(0, 3),
+            IsHitTestVisible = false,
+        };
+
+        var ballBody = new Ellipse
+        {
+            Width = BallSize,
+            Height = BallSize,
+            Fill = new LinearGradientBrush
+            {
+                StartPoint = new RelativePoint(0.15, 0, RelativeUnit.Relative),
+                EndPoint = new RelativePoint(0.85, 1, RelativeUnit.Relative),
+                GradientStops =
+                {
+                    new GradientStop(Color.Parse("#FF3D9BEA"), 0),
+                    new GradientStop(Color.Parse("#FF0F6CBD"), 0.55),
+                    new GradientStop(Color.Parse("#FF0A4C86"), 1),
+                },
+            },
+            Stroke = new SolidColorBrush(Color.Parse("#66FFFFFF")),
+            StrokeThickness = 1.5,
+        };
+
+        var ballGloss = new Ellipse
+        {
+            Width = BallSize * 0.58,
+            Height = BallSize * 0.32,
+            Fill = new LinearGradientBrush
+            {
+                StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative),
+                EndPoint = new RelativePoint(0, 1, RelativeUnit.Relative),
+                GradientStops =
+                {
+                    new GradientStop(Color.Parse("#66FFFFFF"), 0),
+                    new GradientStop(Color.Parse("#00FFFFFF"), 1),
+                },
+            },
             HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 5, 0, 0),
+            IsHitTestVisible = false,
         };
-        _idleRoot.Children.Add(new Ellipse
+
+        var ballIcon = new TextBlock
         {
-            Width = CollapsedSize,
-            Height = CollapsedSize,
-            Fill = new SolidColorBrush(Color.Parse("#331E1E1E"))
-        });
-        _idleRoot.Children.Add(new Ellipse
-        {
-            Width = 16,
-            Height = 16,
-            Fill = new SolidColorBrush(Color.Parse("#CC0F6CBD")),
+            Text = "调",
+            FontSize = 20,
+            FontWeight = FontWeight.Bold,
+            Foreground = Brushes.White,
             HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
-        });
-
-        // ── 卡片态（展开后可见）──
-        _headerText = new TextBlock
-        {
-            FontSize = 13,
-            FontWeight = FontWeight.SemiBold,
-            Foreground = new SolidColorBrush(Color.Parse("#FFFFFFFF")),
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        _closeText = new TextBlock
-        {
-            Text = "×",
-            FontSize = 18,
-            Foreground = new SolidColorBrush(Color.Parse("#B3FFFFFF")),
-            Margin = new Thickness(8, 0, 0, 0),
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        _closeText.PointerPressed += (_, e) =>
-        {
-            e.Handled = true;
-            Resolve(new CapsuleChoice(false, 0));
+            VerticalAlignment = VerticalAlignment.Center,
+            IsHitTestVisible = false,
         };
 
-        var header = new Grid
+        _ballRoot = new Grid
         {
-            ColumnDefinitions = new ColumnDefinitions("*,Auto")
-        };
-        header.Children.Add(_headerText);
-        Grid.SetColumn(_closeText, 1);
-        header.Children.Add(_closeText);
-
-        _bodyText = new TextBlock
-        {
-            FontSize = 13,
-            Foreground = new SolidColorBrush(Color.Parse("#E6FFFFFF")),
-            TextWrapping = TextWrapping.Wrap,
-            MaxLines = 3,
-            Margin = new Thickness(0, 8, 0, 0)
+            Width = BallSize,
+            Height = BallSize,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { ballShadow, ballBody, ballGloss, ballIcon },
         };
 
-        _pendingText = new TextBlock
+        // ── 红色数字角标：贴在球右上角，不拦截点击 ──
+        _badgeText = new TextBlock
         {
+            Text = "1",
             FontSize = 11,
-            Foreground = new SolidColorBrush(Color.Parse("#B30F6CBD")),
-            Margin = new Thickness(0, 4, 0, 0),
-            IsVisible = false
+            FontWeight = FontWeight.Bold,
+            Foreground = Brushes.White,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
         };
 
-        _buttons = new StackPanel { Spacing = 6, Margin = new Thickness(0, 10, 0, 0) };
-
-        _hintText = new TextBlock
+        _badge = new Border
         {
-            FontSize = 11,
-            Foreground = new SolidColorBrush(Color.Parse("#80FFFFFF")),
-            Margin = new Thickness(0, 8, 0, 0)
-        };
-
-        _cardContent = new StackPanel
-        {
-            Margin = new Thickness(14, 12, 14, 12),
-            Children = { header, _pendingText, _bodyText, _buttons, _hintText }
-        };
-
-        _cardRoot = new Border
-        {
-            CornerRadius = new CornerRadius(14),
-            Background = new SolidColorBrush(Color.Parse("#F01C1C1C")),
-            BoxShadow = BoxShadows.Parse("0 6 20 0 #55000000"),
+            MinWidth = BadgeSize,
+            Height = BadgeSize,
+            CornerRadius = new CornerRadius(BadgeSize / 2),
+            Background = new SolidColorBrush(Color.Parse("#FFE53935")),
+            BorderBrush = new SolidColorBrush(Color.Parse("#FFFFFFFF")),
+            BorderThickness = new Thickness(1.5),
+            Padding = new Thickness(4, 0, 4, 0),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top,
             IsVisible = false,
-            Opacity = 0,
-            Child = _cardContent
+            IsHitTestVisible = false,
+            Child = _badgeText,
+        };
+
+        // ── Popup 面板：待确认区 + 历史区 ──
+        _pendingTitle = new TextBlock
+        {
+            FontSize = 12,
+            FontWeight = FontWeight.SemiBold,
+            Foreground = new SolidColorBrush(Color.Parse("#FF0F6CBD")),
+        };
+
+        _pendingBody = new TextBlock
+        {
+            FontSize = 13,
+            Foreground = new SolidColorBrush(Color.Parse("#FF1A1A1A")),
+            TextWrapping = TextWrapping.Wrap,
+            MaxLines = 4,
+        };
+
+        _pendingHint = new TextBlock
+        {
+            FontSize = 11,
+            Foreground = new SolidColorBrush(Color.Parse("#FF8A8A8A")),
+        };
+
+        _pendingButtons = new StackPanel
+        {
+            Spacing = 8,
+            Margin = new Thickness(0, 4, 0, 0),
+        };
+
+        _pendingSection = new Border
+        {
+            CornerRadius = new CornerRadius(12),
+            Background = new SolidColorBrush(Color.Parse("#FFF5FAFF")),
+            BorderBrush = new SolidColorBrush(Color.Parse("#FFD3E5F8")),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(12, 10, 12, 12),
+            IsVisible = false,
+            Child = new StackPanel
+            {
+                Spacing = 6,
+                Children = { _pendingTitle, _pendingBody, _pendingHint, _pendingButtons },
+            },
         };
 
         _historyList = new StackPanel { Spacing = 6 };
 
-        var historyCard = new Border
+        _panelStack = new StackPanel
         {
-            Width = HistoryWidth,
-            MaxHeight = 360,
-            CornerRadius = new CornerRadius(12),
-            Background = new SolidColorBrush(Color.Parse("#FAFFFFFF")),
-            BorderBrush = new SolidColorBrush(Color.Parse("#FFE2E2E2")),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(12, 10, 12, 10),
-            BoxShadow = BoxShadows.Parse("0 4 16 0 #33000000"),
-            Child = new ScrollViewer
-            {
-                MaxHeight = 338,
-                Content = _historyList,
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
-            }
+            Spacing = 10,
+            Margin = new Thickness(14, 12, 14, 12),
+            Children = { _pendingSection, _historyList },
         };
 
-        _historyPopup = new Popup
+        _panelBorder = new Border
         {
-            PlacementTarget = _idleRoot,
+            Width = PanelWidth,
+            MaxHeight = 468,
+            CornerRadius = new CornerRadius(16),
+            Background = new SolidColorBrush(Color.Parse("#FBFFFFFF")),
+            BorderBrush = new SolidColorBrush(Color.Parse("#FFE4E4E4")),
+            BorderThickness = new Thickness(1),
+            BoxShadow = BoxShadows.Parse("0 8 28 0 #40000000"),
+            Child = new ScrollViewer
+            {
+                MaxHeight = 444,
+                Content = _panelStack,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            },
+        };
+
+        _panelPopup = new Popup
+        {
+            PlacementTarget = _ballRoot,
             Placement = PlacementMode.Right,
             IsLightDismissEnabled = true,
-            Child = historyCard
+            Child = _panelBorder,
         };
 
         _shell = new Border
         {
-            CornerRadius = new CornerRadius(23),
-            ClipToBounds = true,
             Background = Brushes.Transparent,
-            Child = new Panel { Children = { _idleRoot, _cardRoot, _historyPopup } }
+            ClipToBounds = false,
+            Child = new Panel { Children = { _ballRoot, _badge, _panelPopup } },
         };
 
         Content = _shell;
 
-        // 拖动：用 AddHandler(handledEventsToo: true) 把被子控件（按钮 / 文本 / 圆点）
-        // 吃掉或标记 Handled 的指针事件捞回根节点，否则胶囊会「焊死」在屏幕上。
-        // 旧版用普通 += 订阅，子控件一旦把 e.Handled 置 true 就收不到事件，拖不动。
+        // 指针事件全部挂在根节点并带 handledEventsToo：子控件（角标/图标/按钮）把 e.Handled
+        // 置 true 也照样能收到，否则球会「焊死」在屏幕上。
         _shell.AddHandler(InputElement.PointerPressedEvent, OnRootPointerPressed,
+            RoutingStrategies.Bubble, handledEventsToo: true);
+        _shell.AddHandler(InputElement.PointerMovedEvent, OnRootPointerMoved,
             RoutingStrategies.Bubble, handledEventsToo: true);
         _shell.AddHandler(InputElement.PointerReleasedEvent, OnRootPointerReleased,
             RoutingStrategies.Bubble, handledEventsToo: true);
+        _shell.AddHandler(InputElement.PointerCaptureLostEvent, OnRootPointerCaptureLost,
+            RoutingStrategies.Direct, handledEventsToo: true);
         _shell.AddHandler(InputElement.TappedEvent, OnRootTapped,
             RoutingStrategies.Bubble, handledEventsToo: true);
-
-        _animTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
-        _animTimer.Tick += (_, _) => OnAnimationTick();
 
         _tickTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _tickTimer.Tick += (_, _) => OnSecondTick();
 
-        // 系统级窗口拖动（BeginMoveDrag → WM_NCLBUTTONDOWN 模态循环）会吃掉鼠标松开事件，
-        // 且 BeginMoveDrag 在部分平台是异步返回、返回时 Position 还没变。旧版把 FinishDrag()
-        // 紧跟在 BeginMoveDrag 后面，会被 `Position == _pressPosition` 直接短路，导致
-        // 拖完既不钳制也不落盘。改为监听 PositionChanged + 去抖，位置稳定后再统一处理。
+        // 鼠标路径由系统移动循环驱动，松开事件可能被吞；位置稳定后再统一钳制/吸附/落盘。
+        // 触摸路径在 OnRootPointerReleased 里直接结算，不走这个去抖。
         _dragSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(220) };
         _dragSaveTimer.Tick += (_, _) =>
         {
             _dragSaveTimer.Stop();
-            if (_animTimer.IsEnabled)
-            {
-                // 展开/收起动画期间尺寸在变，等动画结束再结算，避免把中间帧存成最终坐标。
-                _dragSaveTimer.Start();
-                return;
-            }
-
             FinishDrag();
         };
+
         PositionChanged += (_, _) =>
         {
-            if (_applyingClamp || _animTimer.IsEnabled)
+            // 只对「用户正在拖拽」期间的位置变化去抖；启动/程序改位置/吸附结算后的位置都不再回炉。
+            if (_applyingClamp || _manualDragActive || !_userDragged)
             {
                 return;
             }
@@ -273,117 +327,234 @@ public sealed class ConfirmCapsuleWindow : Window
             _dragSaveTimer.Start();
         };
 
+        // 系统移动循环在松开鼠标后可能还会回写一次迟到位置（WM_MOUSEMOVE 尾巴），
+        // 把刚吸附好的半隐藏位置又顶回屏幕外。延迟再校正一次，位置真变了就补存。
+        _settleTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(260) };
+        _settleTimer.Tick += (_, _) =>
+        {
+            _settleTimer.Stop();
+            if (_manualDragActive || _userDragged || _applyingClamp)
+            {
+                return;
+            }
+
+            var before = Position;
+            ApplyBoundsAndSnap();
+            if (Position != before)
+            {
+                SavePosition();
+            }
+        };
+
         Opened += (_, _) =>
         {
-            // 打开时才取屏幕：此时 Screens / Scaling 已经就绪，且能拿到宿主主窗口所在屏。
+            // 打开时才取屏幕：此时 Screens / Scaling 就绪，且能拿到宿主主窗口所在屏。
             ClampToScreen(useSaved: true);
             _tickTimer.Start();
         };
     }
 
-    /// <summary>当前是否有待处理请求（展开态）。</summary>
+    /// <summary>当前是否有待处理请求。</summary>
     public bool HasPending => _request is not null && !_resolved;
 
-    /// <summary>展示一条新的确认请求（已展开则直接换内容）。</summary>
+    /// <summary>收到一条确认请求：亮角标，不自动弹面板（保持安静）。</summary>
     public void Present(ConfirmationRequest request)
     {
-        if (_historyPopup.IsOpen)
-        {
-            _historyPopup.Close();
-        }
-
         _request = request;
         _resolved = false;
-        BuildContent(request);
+        _tickTimer.Start();
+        UpdateBadge();
+        UpdatePendingSection();
+    }
 
-        if (_expanded)
+    /// <summary>没有待处理请求时收起面板与角标。</summary>
+    public void CollapseIfIdle()
+    {
+        if (HasPending)
         {
-            // 换一单时轻微脉冲，提示内容变了。
-            Pulse();
             return;
         }
 
-        Expand();
-    }
-
-    /// <summary>无请求时收回到小圆点。</summary>
-    public void CollapseIfIdle()
-    {
-        if (!HasPending && _expanded)
+        if (_panelPopup.IsOpen)
         {
-            Collapse();
+            _panelPopup.Close();
         }
+
+        UpdateBadge();
     }
 
-    /// <summary>随插件停止一起关闭（不做动画）。</summary>
+    /// <summary>随插件停止一起关闭。</summary>
     public void CloseForGood()
     {
-        _closingForGood = true;
         _tickTimer.Stop();
-        _animTimer.Stop();
+        _dragSaveTimer.Stop();
         Close();
     }
 
-    /// <summary>点小圆点：在圆点旁边弹出/收起「最近调课」历史面板。</summary>
-    private void ToggleHistory()
+    // ────────────────────────────── 角标 / 面板 ──────────────────────────────
+
+    private void UpdateBadge()
     {
-        // PointerReleased 与 Tapped 可能同时到达，250ms 内只处理一次。
-        if ((DateTime.UtcNow - _lastHistoryToggleUtc).TotalMilliseconds < 250)
+        var show = _request is not null && !_resolved;
+        _badge.IsVisible = show;
+        if (!show)
         {
             return;
         }
 
-        _lastHistoryToggleUtc = DateTime.UtcNow;
-
-        if (_historyPopup.IsOpen)
-        {
-            _historyPopup.Close();
-            return;
-        }
-
-        if (_historyProvider is null)
-        {
-            return;
-        }
-
-        BuildHistory();
-
-        // 靠近屏幕右边缘时往左弹，避免卡片跑到屏幕外。取宿主主窗口所在屏，别用 Screens.Primary 猜。
-        var area = ResolveScreen();
-        var dotX = Position.X + Width * (area?.Scaling ?? 1.0) / 2.0;
-        _historyPopup.Placement = area is not null
-                                  && dotX > area.Value.X + area.Value.Width * 0.6
-            ? PlacementMode.Left
-            : PlacementMode.Right;
-        _historyPopup.Open();
+        var count = Math.Max(1, _request!.PendingCount);
+        _badgeText.Text = count > 99 ? "99+" : count.ToString();
     }
 
-    private void BuildHistory()
+    private void UpdatePendingSection()
     {
-        _historyList.Children.Clear();
-        var records = _historyProvider?.Invoke() ?? Array.Empty<LessonPatchRecord>();
-        var today = DateTime.Today;
+        var request = _request;
+        if (request is null || _resolved)
+        {
+            _pendingSection.IsVisible = false;
+            _pendingButtons.Children.Clear();
+            return;
+        }
 
+        _pendingSection.IsVisible = true;
+
+        var clock = DateTime.Now - request.ReceivedAt < TimeSpan.FromMinutes(1)
+            ? "刚刚"
+            : request.ReceivedAt.ToString("HH:mm");
+        var sender = string.IsNullOrWhiteSpace(request.Sender) ? request.Source : request.Sender;
+        _pendingTitle.Text = $"待确认 · {sender} {clock}{(request.IsUrgent ? " · 紧急" : string.Empty)}";
+        _pendingBody.Text = request.Body;
+
+        _pendingButtons.Children.Clear();
+        if (request.Kind == ConfirmationKind.Clarification)
+        {
+            foreach (var candidate in request.Candidates.Take(4))
+            {
+                var lesson = candidate.Lesson;
+                _pendingButtons.Children.Add(CreateBigButton(
+                    $"{candidate.TimeLabel} {candidate.SubjectName}",
+                    "#FF0F6CBD",
+                    () => Resolve(new CapsuleChoice(true, lesson))));
+            }
+        }
+        else
+        {
+            _pendingButtons.Children.Add(CreateBigButton(
+                "确认执行", "#FF0F6CBD", () => Resolve(new CapsuleChoice(true, 0))));
+        }
+
+        _pendingButtons.Children.Add(CreateBigButton(
+            "忽略", "#FFF0F1F3", () => Resolve(new CapsuleChoice(false, 0)), darkText: true));
+
+        UpdatePendingHint();
+    }
+
+    private void UpdatePendingHint()
+    {
+        if (_request is not { } request || _resolved)
+        {
+            return;
+        }
+
+        var left = request.ExpiresAt - DateTime.Now;
+        if (left < TimeSpan.Zero)
+        {
+            left = TimeSpan.Zero;
+        }
+
+        var extra = request.PendingCount > 1 ? $"（还有 {request.PendingCount - 1} 条排队）" : string.Empty;
+        _pendingHint.Text = $"剩余 {left.Minutes:00}:{left.Seconds:00} 后自动忽略{extra}";
+    }
+
+    /// <summary>触摸友好的大按钮：高度 48 DIP（≥ 44），整行铺满。</summary>
+    private Button CreateBigButton(string text, string background, Action onClick, bool darkText = false)
+    {
+        var button = new Button
+        {
+            Content = new TextBlock
+            {
+                Text = text,
+                FontSize = 15,
+                FontWeight = FontWeight.SemiBold,
+                Foreground = new SolidColorBrush(Color.Parse(darkText ? "#FF444444" : "#FFFFFFFF")),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+            MinHeight = MinTouchTarget,
+            Height = 48,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            CornerRadius = new CornerRadius(10),
+            Background = new SolidColorBrush(Color.Parse(background)),
+            Padding = new Thickness(12, 0, 12, 0),
+        };
+
+        button.Click += (_, _) => onClick();
+        return button;
+    }
+
+    /// <summary>点球：切换面板（PointerReleased 与 Tapped 可能同时到达，250ms 内只处理一次）。</summary>
+    private void TogglePanel()
+    {
+        if ((DateTime.UtcNow - _lastPanelToggleUtc).TotalMilliseconds < 250)
+        {
+            return;
+        }
+
+        _lastPanelToggleUtc = DateTime.UtcNow;
+
+        if (_panelPopup.IsOpen)
+        {
+            _panelPopup.Close();
+            return;
+        }
+
+        RebuildPanel();
+        UpdatePanelPlacement();
+        _panelPopup.Open();
+    }
+
+    private void UpdatePanelPlacement()
+    {
+        var area = ResolveScreen();
+        var scale = area?.Scaling is > 0 ? area.Value.Scaling : 1.0;
+        var ballCenterX = Position.X + WindowSize * scale / 2.0;
+
+        // 球的球心过了屏幕 55% 就往左弹，避免面板跑出屏幕右侧。
+        _panelPopup.Placement = area is not null
+                                && ballCenterX > area.Value.X + area.Value.Width * 0.55
+            ? PlacementMode.Left
+            : PlacementMode.Right;
+    }
+
+    private void RebuildPanel()
+    {
+        UpdatePendingSection();
+
+        _historyList.Children.Clear();
         _historyList.Children.Add(new TextBlock
         {
             Text = "最近调课",
             FontSize = 12,
             FontWeight = FontWeight.SemiBold,
             Foreground = new SolidColorBrush(Color.Parse("#FF1A1A1A")),
-            Margin = new Thickness(0, 0, 0, 2)
+            Margin = new Thickness(0, 0, 0, 2),
         });
 
+        var records = _historyProvider?.Invoke() ?? Array.Empty<LessonPatchRecord>();
         if (records.Count == 0)
         {
             _historyList.Children.Add(new TextBlock
             {
                 Text = "还没有调课记录",
                 FontSize = 12,
-                Foreground = new SolidColorBrush(Color.Parse("#FF777777"))
+                Foreground = new SolidColorBrush(Color.Parse("#FF777777")),
             });
             return;
         }
 
+        var today = DateTime.Today;
         foreach (var record in records.Take(5))
         {
             _historyList.Children.Add(BuildHistoryItem(record, today));
@@ -398,7 +569,7 @@ public sealed class ConfirmCapsuleWindow : Window
         {
             Text = $"[{DayLabel(record.Date, today)} {record.CreatedAt:HH:mm}] 来源: {PlatformLabel(record.SourcePlatform)}",
             FontSize = 11,
-            Foreground = new SolidColorBrush(Color.Parse("#FF777777"))
+            Foreground = new SolidColorBrush(Color.Parse("#FF777777")),
         });
 
         var sender = string.IsNullOrWhiteSpace(record.Sender) ? "老师" : record.Sender.Trim();
@@ -407,11 +578,11 @@ public sealed class ConfirmCapsuleWindow : Window
         var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         row.Children.Add(new TextBlock
         {
-            Text = $"{sender}: {Truncate(raw, 38)}",
+            Text = $"{sender}原话: {Truncate(raw, 34)}",
             FontSize = 12,
             Foreground = new SolidColorBrush(Color.Parse("#FF2A2A2A")),
             TextTrimming = TextTrimming.CharacterEllipsis,
-            VerticalAlignment = VerticalAlignment.Center
+            VerticalAlignment = VerticalAlignment.Center,
         });
 
         if (!string.IsNullOrWhiteSpace(record.RawMessage))
@@ -420,11 +591,12 @@ public sealed class ConfirmCapsuleWindow : Window
             {
                 Content = "复制",
                 FontSize = 11,
-                Height = 22,
-                Padding = new Thickness(8, 0, 8, 0),
-                CornerRadius = new CornerRadius(6),
+                MinHeight = 30,
+                Height = 30,
+                Padding = new Thickness(10, 0, 10, 0),
+                CornerRadius = new CornerRadius(8),
                 Background = new SolidColorBrush(Color.Parse("#FFF0F0F0")),
-                Margin = new Thickness(6, 0, 0, 0)
+                Margin = new Thickness(6, 0, 0, 0),
             };
             copy.Click += async (_, _) =>
             {
@@ -441,15 +613,15 @@ public sealed class ConfirmCapsuleWindow : Window
         panel.Children.Add(row);
         panel.Children.Add(new TextBlock
         {
-            Text = $"执行: 第{record.Lesson}节{record.OriginalSubjectName}改{record.NewSubjectName}（已生效）",
+            Text = $"执行结果: 已生效（第{record.Lesson}节{record.OriginalSubjectName}改{record.NewSubjectName}）",
             FontSize = 12,
-            Foreground = new SolidColorBrush(Color.Parse("#FF0F6CBD"))
+            Foreground = new SolidColorBrush(Color.Parse("#FF0F6CBD")),
         });
         panel.Children.Add(new Border
         {
             Height = 1,
             Background = new SolidColorBrush(Color.Parse("#FFEDEDED")),
-            Margin = new Thickness(0, 5, 0, 3)
+            Margin = new Thickness(0, 5, 0, 3),
         });
 
         return panel;
@@ -468,97 +640,6 @@ public sealed class ConfirmCapsuleWindow : Window
     private static string Truncate(string text, int max) =>
         text.Length <= max ? text : text[..max] + "…";
 
-    private void BuildContent(ConfirmationRequest request)
-    {
-        var time = request.ReceivedAt;
-        var clock = DateTime.Now - time < TimeSpan.FromMinutes(1)
-            ? "刚刚"
-            : time.ToString("HH:mm");
-        var sender = string.IsNullOrWhiteSpace(request.Sender) ? request.Source : request.Sender;
-        _headerText.Text = $"{sender} · {clock}{(request.IsUrgent ? " · 紧急" : string.Empty)}";
-
-        _bodyText.Text = request.Body;
-
-        _pendingText.IsVisible = request.PendingCount > 1;
-        _pendingText.Text = request.PendingCount > 1
-            ? $"还有 {request.PendingCount - 1} 条待确认，处理完这条会自动继续"
-            : string.Empty;
-
-        _buttons.Children.Clear();
-        if (request.Kind == ConfirmationKind.Clarification)
-        {
-            foreach (var candidate in request.Candidates.Take(4))
-            {
-                var lesson = candidate.Lesson;
-                _buttons.Children.Add(CreateButton(
-                    $"{candidate.TimeLabel} {candidate.SubjectName}",
-                    "#FF0F6CBD",
-                    () => Resolve(new CapsuleChoice(true, lesson))));
-            }
-        }
-        else
-        {
-            _buttons.Children.Add(CreateButton("确认执行", "#FF0F6CBD", () => Resolve(new CapsuleChoice(true, 0))));
-        }
-
-        _buttons.Children.Add(CreateButton("忽略", "#33FFFFFF", () => Resolve(new CapsuleChoice(false, 0)), light: true));
-
-        var buttonCount = _buttons.Children.Count;
-        var targetHeight = Math.Max(CapsuleMinHeight, 92 + buttonCount * 44 + (request.PendingCount > 1 ? 18 : 0));
-        AnimateTo(ExpandedWidth, targetHeight, expand: true);
-        _cardRoot.IsVisible = true;
-        _idleRoot.IsVisible = false;
-        _tickTimer.Start();
-        UpdateHint();
-    }
-
-    private Button CreateButton(string text, string background, Action onClick, bool light = false)
-    {
-        var button = new Button
-        {
-            Content = new TextBlock
-            {
-                Text = text,
-                FontSize = 13,
-                Foreground = light
-                    ? new SolidColorBrush(Color.Parse("#FFFFFFFF"))
-                    : new SolidColorBrush(Color.Parse("#FFFFFFFF")),
-                HorizontalAlignment = HorizontalAlignment.Center
-            },
-            Height = 38,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Center,
-            CornerRadius = new CornerRadius(9),
-            Background = new SolidColorBrush(Color.Parse(background)),
-            Padding = new Thickness(10, 0, 10, 0)
-        };
-        button.Click += (_, _) =>
-        {
-            onClick();
-        };
-        return button;
-    }
-
-    private void Expand()
-    {
-        _expanded = true;
-        _idleRoot.IsVisible = false;
-        _cardRoot.IsVisible = true;
-        _cardRoot.Opacity = 0;
-    }
-
-    private void Collapse()
-    {
-        _expanded = false;
-        AnimateTo(CollapsedSize, CollapsedSize, expand: false);
-    }
-
-    private void Pulse()
-    {
-        _cardRoot.Opacity = 0.35;
-        _cardRoot.Opacity = 1;
-    }
-
     private void Resolve(CapsuleChoice choice)
     {
         if (_resolved)
@@ -569,18 +650,23 @@ public sealed class ConfirmCapsuleWindow : Window
         _resolved = true;
         _request = null;
         _tickTimer.Stop();
+        _pendingSection.IsVisible = false;
+        _pendingButtons.Children.Clear();
+
+        if (_panelPopup.IsOpen)
+        {
+            _panelPopup.Close();
+        }
+
+        UpdateBadge();
+
         try
         {
             Resolved?.Invoke(choice);
         }
         catch
         {
-            // 回调异常不能卡住胶囊。
-        }
-
-        if (!_closingForGood)
-        {
-            Collapse();
+            // 回调异常不能卡住悬浮球。
         }
     }
 
@@ -597,80 +683,17 @@ public sealed class ConfirmCapsuleWindow : Window
             return;
         }
 
-        UpdateHint();
-    }
-
-    private void UpdateHint()
-    {
-        if (_request is not { } request)
+        if (_pendingSection.IsVisible)
         {
-            return;
-        }
-
-        var left = request.ExpiresAt - DateTime.Now;
-        if (left < TimeSpan.Zero)
-        {
-            left = TimeSpan.Zero;
-        }
-
-        _hintText.Text = $"剩余 {left.Minutes:00}:{left.Seconds:00} · 超时自动忽略";
-    }
-
-    private void AnimateTo(double width, double height, bool expand)
-    {
-        _animFromWidth = Width;
-        _animFromHeight = Height;
-        _animToWidth = width;
-        _animToHeight = height;
-        _animElapsed = 0;
-        _animatingExpand = expand;
-        _animTimer.Start();
-    }
-
-    private bool _animatingExpand;
-
-    private void OnAnimationTick()
-    {
-        _animElapsed += 16;
-        var t = Math.Clamp(_animElapsed / AnimDurationMs, 0, 1);
-        // 展开用轻微回弹，收起用平滑缓出。
-        var eased = _animatingExpand ? EaseOutBack(t) : EaseOutCubic(t);
-
-        Width = _animFromWidth + (_animToWidth - _animFromWidth) * eased;
-        Height = _animFromHeight + (_animToHeight - _animFromHeight) * eased;
-        // 胶囊从小圆点展开成 340x200 时尺寸会变大，每一帧都重新钳制，
-        // 保证任何时刻窗口右/下边缘都不会越过工作区。
-        ClampToScreen();
-        _cardRoot.Opacity = _animatingExpand ? Math.Clamp(t * 2, 0, 1) : Math.Clamp(1 - t * 3, 0, 1);
-
-        if (t < 1)
-        {
-            return;
-        }
-
-        _animTimer.Stop();
-        if (!_animatingExpand)
-        {
-            _cardRoot.IsVisible = false;
-            _idleRoot.IsVisible = true;
-            Width = CollapsedSize;
-            Height = CollapsedSize;
+            UpdatePendingHint();
         }
     }
 
-    private static double EaseOutCubic(double t) => 1 - Math.Pow(1 - t, 3);
-
-    private static double EaseOutBack(double t)
-    {
-        const double c1 = 1.70158;
-        const double c3 = c1 + 1;
-        return 1 + c3 * Math.Pow(t - 1, 3) + c1 * Math.Pow(t - 1, 2);
-    }
+    // ────────────────────────────── 坐标 ──────────────────────────────
 
     /// <summary>
     /// 取「宿主主窗口所在的屏幕工作区」，而不是 Screens.All.FirstOrDefault() 里某个未知虚拟屏。
-    /// 优先级：宿主主窗口 → 胶囊自身当前位置 → Primary → All 兜底。
-    /// 只返回纯值类型，不显式引用 Avalonia 的 Screen 类型名（各版本命名空间不一致）。
+    /// 优先级：宿主主窗口 → 小球自身当前位置 → Primary → All 兜底。
     /// </summary>
     private ScreenWorkArea? ResolveScreen()
     {
@@ -729,11 +752,7 @@ public sealed class ConfirmCapsuleWindow : Window
         return null;
     }
 
-    /// <summary>
-    /// 把窗口左上角钳制在当前屏幕工作区内（WorkingArea 已排除任务栏）。
-    /// 窗口宽高是 DIP，工作区与 Position 是物理像素，缩放由 Screen.Scaling 换算。
-    /// useSaved=true 时优先读取配置里上次拖拽的 X/Y，并同样钳制。
-    /// </summary>
+    /// <summary>把窗口位置落到当前屏幕工作区内（WorkingArea 已排除任务栏）。</summary>
     private void ClampToScreen(bool useSaved = false)
     {
         var area = ResolveScreen();
@@ -742,20 +761,27 @@ public sealed class ConfirmCapsuleWindow : Window
             return;
         }
 
-        var desiredX = useSaved ? CapsulePositionCalculator.FromSaved(_savedX) : Position.X;
-        var desiredY = useSaved ? CapsulePositionCalculator.FromSaved(_savedY) : Position.Y;
+        ScreenPoint point;
+        if (useSaved)
+        {
+            var sx = CapsulePositionCalculator.FromSaved(_savedX);
+            var sy = CapsulePositionCalculator.FromSaved(_savedY);
 
-        var point = CapsulePositionCalculator.Clamp(
-            area.Value,
-            Width,
-            Height,
-            MarginDip,
-            desiredX,
-            desiredY);
+            // 有保存坐标时允许「贴边隐藏一半」的合法位置，避免重启把上次的吸附位置弹回屏内；
+            // 从未拖动过（-1 哨兵）则回默认右下角停靠。
+            point = sx is not null && sy is not null
+                ? CapsulePositionCalculator.SnapToEdgeHalfHidden(
+                    area.Value, Width, Height, MarginDip, SnapThresholdDip, sx, sy)
+                : CapsulePositionCalculator.Clamp(area.Value, Width, Height, MarginDip, null, null);
+        }
+        else
+        {
+            point = CapsulePositionCalculator.Clamp(
+                area.Value, Width, Height, MarginDip, Position.X, Position.Y);
+        }
 
         if (point.X != Position.X || point.Y != Position.Y)
         {
-            // 钳制本身也会改 Position，别让它反过来触发「用户拖动」的去抖结算。
             _applyingClamp = true;
             try
             {
@@ -768,20 +794,26 @@ public sealed class ConfirmCapsuleWindow : Window
         }
     }
 
+    // ────────────────────────────── 指针交互 ──────────────────────────────
+
     /// <summary>
-    /// 根节点用 handledEventsToo 捞回指针事件：子控件把 e.Handled 置 true 也照样能拖。
-    /// BeginMoveDrag 在 Windows 上会进入系统模态移动循环，鼠标松开事件被系统消费，
-    /// 因此这里不结算坐标，统一交给 PositionChanged 去抖（见 _dragSaveTimer）和
-    /// PointerReleased 兜底。
+    /// 主键判断同时兼容鼠标与触摸：
+    /// 触摸的 IsLeftButtonPressed 在部分平台/驱动下可能为 false，用 PointerUpdateKind 与 PointerType 兜底。
     /// </summary>
+    private static bool IsPrimaryPress(PointerPressedEventArgs e, PointerPoint point) =>
+        point.Properties.IsLeftButtonPressed
+        || point.Properties.PointerUpdateKind == PointerUpdateKind.LeftButtonPressed
+        || e.Pointer.Type is PointerType.Touch or PointerType.Pen;
+
     private void OnRootPointerPressed(object? sender, PointerPressedEventArgs e)
     {
-        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+        var point = e.GetCurrentPoint(this);
+        if (!IsPrimaryPress(e, point))
         {
             return;
         }
 
-        // 按钮 / 关闭叉 / 输入类控件优先响应点击，避免一点按钮就把窗口拖走。
+        // 面板里的按钮 / 复制按钮优先响应点击，不启动拖动。
         if (IsInsideInteractiveChild(e.Source))
         {
             _suppressClickUntilUtc = DateTime.UtcNow.AddMilliseconds(300);
@@ -790,40 +822,95 @@ public sealed class ConfirmCapsuleWindow : Window
 
         _pressPosition = Position;
         _userDragged = true;
-        if (_historyPopup.IsOpen)
+
+        if (e.Pointer.Type == PointerType.Mouse)
         {
-            _historyPopup.Close();
+            // 鼠标：系统级移动循环最跟手；坐标由 PositionChanged 去抖结算。
+            try
+            {
+                BeginMoveDrag(e);
+            }
+            catch
+            {
+                // 个别平台立即返回或抛错，交给去抖与 PointerReleased 兜底。
+            }
+
+            return;
         }
 
+        // 触摸 / 笔：Windows 的 BeginMoveDrag 依赖鼠标消息（WM_NCLBUTTONDOWN 模态循环），
+        // 触摸输入不产生鼠标消息，所以必须在 PointerMoved 里手动搬窗口。
+        var area = ResolveScreen();
+        _dragScale = area?.Scaling is > 0 ? area.Value.Scaling : 1.0;
+        _manualDragStartWindow = new ScreenPoint(Position.X, Position.Y);
+        _manualDragStartPointer = ToScreenPixel(point.Position, _dragScale);
+        _manualDragActive = true;
+        e.Pointer.Capture(_shell);
+        e.Handled = true;
+    }
+
+    private void OnRootPointerMoved(object? sender, PointerEventArgs e)
+    {
+        if (!_manualDragActive)
+        {
+            return;
+        }
+
+        var point = e.GetCurrentPoint(this);
+        var current = ToScreenPixel(point.Position, _dragScale);
+        var target = CapsulePositionCalculator.DragTo(
+            _manualDragStartWindow, _manualDragStartPointer, current);
+
+        _applyingClamp = true;
         try
         {
-            BeginMoveDrag(e);
+            Position = new PixelPoint(target.X, target.Y);
         }
-        catch
+        finally
         {
-            // 某些平台 BeginMoveDrag 会立即返回或抛错；位置变化由 PositionChanged 兜底，
-            // PointerReleased 能收到时也会补一次钳制。
+            _applyingClamp = false;
         }
+
+        e.Handled = true;
     }
 
     private void OnRootPointerReleased(object? sender, PointerReleasedEventArgs e)
     {
+        if (_manualDragActive)
+        {
+            _manualDragActive = false;
+            e.Pointer.Capture(null);
+            FinishDrag();
+            e.Handled = true;
+            return;
+        }
+
         if (Position != _pressPosition)
         {
-            // 系统拖动循环若把松开事件漏了回来，这里立即拉回工作区；
-            // 落盘由 PositionChanged 去抖统一负责，避免重复写配置。
-            ClampToScreen();
+            // 拖拽结算（钳制 + 边缘吸附 + 落盘）已由 _dragSaveTimer → FinishDrag 统一处理。
+            // 这里只抑制点击，不能再 ClampToScreen——否则会把刚吸附好的半隐藏位置又拉回屏内。
             _suppressClickUntilUtc = DateTime.UtcNow.AddMilliseconds(300);
             return;
         }
 
         _userDragged = false;
-        if (DateTime.UtcNow < _suppressClickUntilUtc || _expanded)
+        if (DateTime.UtcNow < _suppressClickUntilUtc)
         {
             return;
         }
 
-        ToggleHistory();
+        TogglePanel();
+    }
+
+    private void OnRootPointerCaptureLost(object? sender, PointerCaptureLostEventArgs e)
+    {
+        if (!_manualDragActive)
+        {
+            return;
+        }
+
+        _manualDragActive = false;
+        FinishDrag();
     }
 
     private void OnRootTapped(object? sender, TappedEventArgs e)
@@ -837,34 +924,64 @@ public sealed class ConfirmCapsuleWindow : Window
         if (DateTime.UtcNow >= _suppressClickUntilUtc)
         {
             _userDragged = false;
-            if (!_expanded)
-            {
-                ToggleHistory();
-            }
+            TogglePanel();
         }
 
         e.Handled = true;
     }
 
-    /// <summary>位置稳定后：先拉回工作区，再把新坐标写回配置文件。</summary>
-    private void FinishDrag()
+    private ScreenPoint ToScreenPixel(Point inWindowDip, double scale) =>
+        new(Position.X + (int)Math.Round(inWindowDip.X * scale),
+            Position.Y + (int)Math.Round(inWindowDip.Y * scale));
+
+    /// <summary>钳制回工作区，再按当前屏幕判断是否需要贴边吸附（隐藏一半）。</summary>
+    private void ApplyBoundsAndSnap()
     {
-        if (_applyingClamp || _animTimer.IsEnabled)
+        ClampToScreen();
+
+        var area = ResolveScreen();
+        if (area is not { } a || a.Width <= 0 || a.Height <= 0)
         {
             return;
         }
 
-        ClampToScreen();
-        if (!_userDragged)
+        var snapped = CapsulePositionCalculator.SnapToEdgeHalfHidden(
+            a, Width, Height, MarginDip, SnapThresholdDip, Position.X, Position.Y);
+
+        if (snapped.X == Position.X && snapped.Y == Position.Y)
+        {
+            return;
+        }
+
+        _applyingClamp = true;
+        try
+        {
+            Position = new PixelPoint(snapped.X, snapped.Y);
+        }
+        finally
+        {
+            _applyingClamp = false;
+        }
+    }
+
+    /// <summary>拖拽结算：钳制 + 贴边吸附 → 写回配置 → 排一次延迟校正。只处理用户真实拖拽。</summary>
+    private void FinishDrag()
+    {
+        if (_applyingClamp || !_userDragged)
         {
             return;
         }
 
         _userDragged = false;
+        ApplyBoundsAndSnap();
         SavePosition();
         _suppressClickUntilUtc = DateTime.UtcNow.AddMilliseconds(300);
+
+        _settleTimer.Stop();
+        _settleTimer.Start();
     }
 
+    /// <summary>判断事件源是否落在按钮 / 输入类 / 滚动容器里（这些优先响应点击，不启动拖动）。</summary>
     private bool IsInsideInteractiveChild(object? source)
     {
         if (source is not Visual visual)
@@ -874,7 +991,7 @@ public sealed class ConfirmCapsuleWindow : Window
 
         for (var current = visual; current is not null; current = current.GetVisualParent())
         {
-            if (current is Button or TextBox or ScrollViewer || ReferenceEquals(current, _closeText))
+            if (current is Button or TextBox or ScrollViewer)
             {
                 return true;
             }
@@ -888,16 +1005,18 @@ public sealed class ConfirmCapsuleWindow : Window
         return false;
     }
 
-    private void SavePosition()
-    {
-        _onMoved?.Invoke(Position.X, Position.Y);
-    }
+    private void SavePosition() => _onMoved?.Invoke(Position.X, Position.Y);
 
     protected override void OnClosed(EventArgs e)
     {
         _tickTimer.Stop();
-        _animTimer.Stop();
         _dragSaveTimer.Stop();
+        _settleTimer.Stop();
+        if (_panelPopup.IsOpen)
+        {
+            _panelPopup.Close();
+        }
+
         base.OnClosed(e);
     }
 }

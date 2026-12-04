@@ -75,6 +75,75 @@ public static class CapsulePositionCalculator
     public static double? FromSaved(double value) =>
         value == UnsetSentinel || double.IsNaN(value) || double.IsInfinity(value) ? null : value;
 
+    /// <summary>默认边缘吸附阈值（DIP）：松手时离工作区边缘小于该值就吸附。</summary>
+    public const double DefaultSnapThresholdDip = 50;
+
+    /// <summary>
+    /// 松手吸附：靠近工作区某条边时把球**贴到该边并隐藏一半**（球心正好落在边界线上），
+    /// 既贴边又不完全占位置。只在距离小于 <paramref name="snapThresholdDip"/> 时吸附；
+    /// 未吸附时按常规钳制，保证仍在工作区内。阈值与边距按 DIP 给，内部乘缩放换算成物理像素。
+    /// 注意：吸附后的坐标是**故意越出工作区**的（隐藏一半），不要再回钳。
+    /// </summary>
+    public static ScreenPoint SnapToEdgeHalfHidden(
+        ScreenWorkArea area,
+        double windowWidthDip,
+        double windowHeightDip,
+        double marginDip = DefaultMarginDip,
+        double snapThresholdDip = DefaultSnapThresholdDip,
+        double? x = null,
+        double? y = null)
+    {
+        var scale = NormalizeScale(area.Scaling);
+        var winW = Math.Max(0, windowWidthDip) * scale;
+        var winH = Math.Max(0, windowHeightDip) * scale;
+        var margin = Math.Max(0, marginDip) * scale;
+        var threshold = Math.Max(0, snapThresholdDip) * scale;
+
+        var left = area.X + margin;
+        var top = area.Y + margin;
+        var right = area.X + Math.Max(0, area.Width) - winW - margin;
+        var bottom = area.Y + Math.Max(0, area.Height) - winH - margin;
+
+        if (right < left) right = left;
+        if (bottom < top) bottom = top;
+
+        // 先常规钳制，保证起点本身是合法位置。
+        var nx = Math.Clamp(x ?? left, left, right);
+        var ny = Math.Clamp(y ?? top, top, bottom);
+
+        var halfW = winW / 2;
+        var halfH = winH / 2;
+
+        // 贴边隐藏一半：窗口左上角 = 屏幕边界 - 半个窗口尺寸，球心压在边界线上。
+        if (nx - left <= threshold)
+        {
+            nx = area.X - halfW;
+        }
+        else if (right - nx <= threshold)
+        {
+            nx = area.X + area.Width - halfW;
+        }
+
+        if (ny - top <= threshold)
+        {
+            ny = area.Y - halfH;
+        }
+        else if (bottom - ny <= threshold)
+        {
+            ny = area.Y + area.Height - halfH;
+        }
+
+        return new ScreenPoint((int)Math.Round(nx), (int)Math.Round(ny));
+    }
+
+    /// <summary>
+    /// 手动拖拽（触摸 / 笔）的位移换算：窗口新位置 = 起始窗口位置 + 指针位移。
+    /// 起点与当前点都是屏幕物理像素，避免窗口移动后相对坐标自我抵消。
+    /// </summary>
+    public static ScreenPoint DragTo(ScreenPoint startWindow, ScreenPoint startPointer, ScreenPoint currentPointer) =>
+        new(startWindow.X + currentPointer.X - startPointer.X,
+            startWindow.Y + currentPointer.Y - startPointer.Y);
+
     private static double Choose(double? saved, double fallback, double min, double max)
     {
         // 双保险：即使调用方忘了先过 FromSaved，-1 也一律按「未设置」处理。
