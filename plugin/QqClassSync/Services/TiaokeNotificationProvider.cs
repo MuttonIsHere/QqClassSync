@@ -22,7 +22,7 @@ namespace QqClassSync.Services;
 /// </summary>
 [NotificationProviderInfo(
     "b7f3c1a2-5d4e-4f6a-9b8c-0d1e2f3a4b5c",
-    "QQ 调课同步",
+    "不想换课表",
     "\uE02B",
     "监听 QQ 群聊中的「#调课」消息，自动修改临时层课表并提醒。")]
 public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHostedService
@@ -93,7 +93,7 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
         }
 
         TiaokeLog.Info(_logger, 
-            "QQ 调课同步已启动（间隔 {Interval}s，关键词 {Keyword}，自动应用 {AutoApply}）",
+            "不想换课表已启动（间隔 {Interval}s，关键词 {Keyword}，自动应用 {AutoApply}）",
             settings.ScanIntervalSeconds, settings.Keyword, settings.AutoApply);
         TiaokeLog.Info(_logger, "今天生效的课表：{Plan}", patcher.DescribeTodayPlan());
         TiaokeLog.Info(_logger, 
@@ -122,7 +122,7 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
             return;
         }
 
-        TiaokeLog.Info(_logger, "QQ 调课同步正在停止…");
+        TiaokeLog.Info(_logger, "不想换课表正在停止…");
         CloseCapsule();
         await cts.CancelAsync();
         try
@@ -189,7 +189,7 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
                         && !_warnedAboutAccess)
                     {
                         _warnedAboutAccess = true;
-                        Show("QQ 调课同步", "没有通知监听权限，无法读取 QQ 消息。请检查 Windows 通知设置后重启 ClassIsland。");
+                        Show("不想换课表", "没有通知监听权限，无法读取 QQ 消息。请检查 Windows 通知设置后重启 ClassIsland。");
                     }
 
                     foreach (var toast in toasts)
@@ -514,8 +514,41 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
             _ => "调课失败"
         };
 
-        Show(title, $"{Prefix(source)}{outcome.Summary()}");
+        // 全部成功时用傲娇口吻回话：优先取 AI 给的 Quip，没有就按调课内容拼一句。
+        var notifyBody = (outcome.AnyApplied, outcome.Failures.Count) is (true, 0)
+            ? $"{Prefix(source)}{FirstQuip(commands) ?? BuildQuip(commands)}"
+            : $"{Prefix(source)}{outcome.Summary()}";
+
+        Show(title, notifyBody);
         return outcome.AnyApplied;
+    }
+
+    /// <summary>取这批指令里第一条非空傲娇短句（AI 生成的）。</summary>
+    private static string? FirstQuip(IReadOnlyList<TiaokeCommand> commands) =>
+        commands.Select(c => c.Quip?.Trim())
+            .FirstOrDefault(q => !string.IsNullOrWhiteSpace(q));
+
+    /// <summary>
+    /// 没有 AI 傲娇短句时的兜底：按调课内容拼一句，语气与「不想换课表」人设一致。
+    /// 纯字符串拼接、不走 AI，保证确定性与零额外开销。
+    /// </summary>
+    private static string BuildQuip(IReadOnlyList<TiaokeCommand> commands)
+    {
+        var applied = commands.Where(c => c.Kind != TiaokeCommandKind.Undo).ToList();
+        if (applied.Count == 0)
+        {
+            return "行吧，撤销了。下次别这么折腾。";
+        }
+
+        var first = applied[0];
+        var lessonLabel = first.Lesson > 0 ? $"第{first.Lesson}节" : "这节课";
+        var target = string.IsNullOrWhiteSpace(first.FromSubject)
+            ? $"{lessonLabel}换成{first.ToSubject}"
+            : $"{lessonLabel}{first.FromSubject}换成{first.ToSubject}";
+
+        return applied.Count == 1
+            ? $"收到，勉强帮您把{target}了。"
+            : $"收到，勉强帮您把{target}等 {applied.Count} 节都改了。";
     }
 
     /// <summary>在 UI 线程内执行：撤销 + 调课/互换，汇总成「部分成功」结果。</summary>

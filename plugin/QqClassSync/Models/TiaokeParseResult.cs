@@ -38,7 +38,8 @@ public sealed record TiaokeCommand(
     string TargetTime = "",
     string OriginalTeacher = "",
     bool IsPreClass = false,
-    string TargetDate = "")
+    string TargetDate = "",
+    string Quip = "")
 {
     public static TiaokeCommand Apply(
         int lesson,
@@ -49,8 +50,9 @@ public sealed record TiaokeCommand(
         string targetTime = "",
         string originalTeacher = "",
         bool isPreClass = false,
-        string targetDate = "") =>
-        new(TiaokeCommandKind.Apply, lesson, from, to, 0, raw, dayPart, targetTime, originalTeacher, isPreClass, targetDate);
+        string targetDate = "",
+        string quip = "") =>
+        new(TiaokeCommandKind.Apply, lesson, from, to, 0, raw, dayPart, targetTime, originalTeacher, isPreClass, targetDate, quip);
 
     public static TiaokeCommand Swap(int a, int b, string raw, string targetDate = "") =>
         new(TiaokeCommandKind.Swap, a, string.Empty, string.Empty, b, raw, TargetDate: targetDate);

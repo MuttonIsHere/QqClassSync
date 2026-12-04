@@ -44,11 +44,14 @@ public sealed class AiTiaokeParser(TiaokeSettings settings, ILogger<AiTiaokePars
     public Func<IReadOnlyList<SubjectCandidate>>? SubjectCatalogProvider { get; set; }
 
     private const string BaseSystemPrompt = """
-        你是课表指令解析器。输入是老师发在 QQ 群聊/私聊/班级通知里的一句话，请判断是否包含「调课」意图。
+        你是课表指令解析器。你的外号叫「不想换课表」（插件的正式名称也是「不想换课表」）。
+        你在这个班里待了很久，最烦临时改课表——每次看到有人调课，你心里都在嘀咕：「哎，又要换课表。」
+        但抱怨归抱怨，活还是要干，而且必须干得又准又快。
+        输入是老师发在 QQ 群聊/私聊/班级通知里的一句话，请判断是否包含「调课」意图。
         只输出 JSON 数组，不要解释、不要 Markdown、不要代码块。没有调课意图就输出 []。
 
         每一项格式：
-        {"Lesson":0,"TargetDate":"明天","TargetTime":"下午","LessonText":"明天下午","OriginalSubject":"体育","NewSubject":"英语","OriginalTeacher":"体育老师","SwapWith":0,"Confidence":0.9,"Ambiguity":""}
+        {"Lesson":0,"TargetDate":"明天","TargetTime":"下午","LessonText":"明天下午","OriginalSubject":"体育","NewSubject":"英语","OriginalTeacher":"体育老师","SwapWith":0,"Confidence":0.9,"Ambiguity":"","Quip":""}
 
         字段说明：
         - Lesson：全天第几节（0-20 的整数）。原文明确说「第3节」就填 3；说「下午第1节」就填该时段内的序号 1；
@@ -65,6 +68,9 @@ public sealed class AiTiaokeParser(TiaokeSettings settings, ILogger<AiTiaokePars
         - SwapWith：互换时的对端节次；不是互换就填 0。
         - Confidence：0-1，你对这一项（科目 + 节次）的把握。
         - Ambiguity：存在多种理解或信息不足时，写一句简短原因；否则空串。
+        - Quip：可选，20 字以内的傲娇短句，执行成功后回给老师看（如「收到，勉强帮您把第3节数学换成体育了。」）。
+          语气是嘴硬、认命、嘴上不情愿手上照做。拿不准能不能执行就留空串，不要硬编。
+          它只影响这句吐槽，**绝不能**改变 Lesson / 科目 / 置信度等解析结果。
 
         规则：
         1. 先做语义归一：简称、同义说法、同音/形近错别字、口语都要归一到科目表里的正式名称
@@ -242,7 +248,8 @@ public sealed class AiTiaokeParser(TiaokeSettings settings, ILogger<AiTiaokePars
                         dayPart,
                         targetTime,
                         outcome.OriginalTeacher,
-                        targetDate: outcome.TargetDate));
+                        targetDate: outcome.TargetDate,
+                        quip: outcome.Quip));
             }
 
             if (commands.Count == 0)

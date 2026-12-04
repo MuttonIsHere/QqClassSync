@@ -16,7 +16,7 @@ namespace QqClassSync.Views;
 /// 设置页：监听开关、关键词、轮询间隔、行为开关，以及「撤销今天的调课」按钮。
 /// 设置改动会防抖 500ms 后写回 Settings.json。
 /// </summary>
-[SettingsPageInfo("qq.classsync.settings", "QQ 调课同步", "\uE02B", "\uE02B")]
+[SettingsPageInfo("qq.classsync.settings", "不想换课表", "\uE02B", "\uE02B")]
 public partial class TiaokeSettingsPage : SettingsPageBase
 {
     private readonly TiaokeSettings _settings;

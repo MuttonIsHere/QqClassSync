@@ -38,6 +38,9 @@ public sealed class ConfirmCapsuleWindow : Window
     private const double MarginDip = 12;
     private const double SnapThresholdDip = 50;
 
+    /// <summary>触摸/笔判定「这是拖动」的最小位移（DIP）。小于它算点击，避免手指抖动把面板点不开。</summary>
+    private const double TouchDragThresholdDip = 8;
+
     private readonly Border _shell;
     private readonly Grid _ballRoot;
     private readonly Border _badge;
@@ -69,6 +72,7 @@ public sealed class ConfirmCapsuleWindow : Window
 
     // 触摸 / 笔的手动拖拽状态
     private bool _manualDragActive;
+    private bool _manualDragMoved;
     private double _dragScale = 1.0;
     private ScreenPoint _manualDragStartWindow;
     private ScreenPoint _manualDragStartPointer;
@@ -106,7 +110,7 @@ public sealed class ConfirmCapsuleWindow : Window
         Width = WindowSize;
         Height = WindowSize;
         WindowStartupLocation = WindowStartupLocation.Manual;
-        Title = "QQ 调课同步";
+        Title = "不想换课表";
 
         // ── 球体：投影 + 渐变球身 + 描边 + 高光 + 图标 ──
         var ballShadow = new Ellipse
@@ -249,11 +253,20 @@ public sealed class ConfirmCapsuleWindow : Window
 
         _historyList = new StackPanel { Spacing = 6 };
 
+        // 面板顶部大字标题：一眼看出这是「不想换课表」
+        var panelTitle = new TextBlock
+        {
+            Text = "不想换课表",
+            FontSize = 18,
+            FontWeight = FontWeight.Bold,
+            Foreground = new SolidColorBrush(Color.Parse("#FF102A43")),
+        };
+
         _panelStack = new StackPanel
         {
             Spacing = 10,
             Margin = new Thickness(14, 12, 14, 12),
-            Children = { _pendingSection, _historyList },
+            Children = { panelTitle, _pendingSection, _historyList },
         };
 
         _panelBorder = new Border
@@ -821,11 +834,11 @@ public sealed class ConfirmCapsuleWindow : Window
         }
 
         _pressPosition = Position;
-        _userDragged = true;
 
         if (e.Pointer.Type == PointerType.Mouse)
         {
             // 鼠标：系统级移动循环最跟手；坐标由 PositionChanged 去抖结算。
+            _userDragged = true;
             try
             {
                 BeginMoveDrag(e);
@@ -840,11 +853,14 @@ public sealed class ConfirmCapsuleWindow : Window
 
         // 触摸 / 笔：Windows 的 BeginMoveDrag 依赖鼠标消息（WM_NCLBUTTONDOWN 模态循环），
         // 触摸输入不产生鼠标消息，所以必须在 PointerMoved 里手动搬窗口。
+        // 先按「点击」算：位移超过 TouchDragThresholdDip 才升级成拖动，避免手指抖动点不开面板。
         var area = ResolveScreen();
         _dragScale = area?.Scaling is > 0 ? area.Value.Scaling : 1.0;
         _manualDragStartWindow = new ScreenPoint(Position.X, Position.Y);
         _manualDragStartPointer = ToScreenPixel(point.Position, _dragScale);
         _manualDragActive = true;
+        _manualDragMoved = false;
+        _userDragged = false;
         e.Pointer.Capture(_shell);
         e.Handled = true;
     }
@@ -858,6 +874,24 @@ public sealed class ConfirmCapsuleWindow : Window
 
         var point = e.GetCurrentPoint(this);
         var current = ToScreenPixel(point.Position, _dragScale);
+
+        if (!_manualDragMoved)
+        {
+            var dx = current.X - _manualDragStartPointer.X;
+            var dy = current.Y - _manualDragStartPointer.Y;
+            var threshold = TouchDragThresholdDip * _dragScale;
+
+            // 手指抖动没超过阈值：不搬窗口，松手时仍按点击处理。
+            if (Math.Abs(dx) < threshold && Math.Abs(dy) < threshold)
+            {
+                e.Handled = true;
+                return;
+            }
+
+            _manualDragMoved = true;
+            _userDragged = true;
+        }
+
         var target = CapsulePositionCalculator.DragTo(
             _manualDragStartWindow, _manualDragStartPointer, current);
 
@@ -880,6 +914,20 @@ public sealed class ConfirmCapsuleWindow : Window
         {
             _manualDragActive = false;
             e.Pointer.Capture(null);
+
+            if (!_manualDragMoved)
+            {
+                // 手指基本没动 → 当作点击：开/收面板，不吸附、不落盘。
+                _userDragged = false;
+                if (DateTime.UtcNow >= _suppressClickUntilUtc)
+                {
+                    TogglePanel();
+                }
+
+                e.Handled = true;
+                return;
+            }
+
             FinishDrag();
             e.Handled = true;
             return;
@@ -973,6 +1021,13 @@ public sealed class ConfirmCapsuleWindow : Window
         }
 
         _userDragged = false;
+
+        // 没实际移动过（例如只是点了一下）就不吸附、不落盘，避免把点击当成贴边。
+        if (Position == _pressPosition)
+        {
+            return;
+        }
+
         ApplyBoundsAndSnap();
         SavePosition();
         _suppressClickUntilUtc = DateTime.UtcNow.AddMilliseconds(300);

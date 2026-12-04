@@ -33,7 +33,7 @@ public sealed class ManualPickWindow : Window
         _onResolved = onResolved;
         _expiresAt = expiresAt;
 
-        Title = "调课待确认 - QQ 调课同步";
+        Title = "调课待确认 - 不想换课表";
         Width = 520;
         SizeToContent = SizeToContent.Height;
         CanResize = false;

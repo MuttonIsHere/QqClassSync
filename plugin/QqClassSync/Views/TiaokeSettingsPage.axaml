@@ -19,7 +19,7 @@
                               VerticalAlignment="Center"
                               Margin="0,0,12,0" />
                 <StackPanel VerticalAlignment="Center">
-                    <TextBlock FontSize="24" FontWeight="SemiBold">QQ 调课同步</TextBlock>
+                    <TextBlock FontSize="24" FontWeight="SemiBold">不想换课表</TextBlock>
                     <TextBlock FontSize="13"
                                Foreground="{DynamicResource TextFillColorTertiaryBrush}">
                         监听 QQ 群聊 / 私聊里的「#调课」消息，自动给临时层课表打补丁

@@ -278,6 +278,15 @@ public static class AiResponseParser
             ? ReadString(ambiguityElement).Trim()
             : string.Empty;
 
+        // 傲娇短句：可选，只用于执行成功后回给老师；截断防止模型写成长篇。
+        var quip = TryGetAnyProperty(element, out var quipElement, "Quip", "Remark", "Tone")
+            ? ReadString(quipElement).Trim()
+            : string.Empty;
+        if (quip.Length > 40)
+        {
+            quip = quip[..40] + "…";
+        }
+
         return new AiParseOutcome(
             lesson,
             originalSubject,
@@ -288,7 +297,8 @@ public static class AiResponseParser
             lessonText,
             targetTime,
             originalTeacher,
-            targetDate);
+            targetDate,
+            quip);
     }
 
     /// <summary>从「下午第二节」这类文本里取第一个数字（中文/阿拉伯都支持）。</summary>
@@ -403,4 +413,5 @@ public sealed record AiParseOutcome(
     string LessonText = "",
     string TargetTime = "",
     string OriginalTeacher = "",
-    string TargetDate = "");
+    string TargetDate = "",
+    string Quip = "");
