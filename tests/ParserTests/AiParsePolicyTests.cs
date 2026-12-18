@@ -55,8 +55,21 @@ internal static class AiParsePolicyTests
         failed += Check(AiParsePolicy.LooksLikeIntent("第三节换一下，语文老师代课"), "换课/代课应进入预筛");
         failed += Check(AiParsePolicy.LooksLikeIntent("体育课改英语"), "「体育课改英语」应进入预筛");
         failed += Check(AiParsePolicy.LooksLikeIntent("体育老师上不了了，体育课改英语"), "「上不了 + 课改」应进入预筛");
+        failed += Check(AiParsePolicy.LooksLikeIntent("下午串一下课"), "「串课」应进入预筛");
+        failed += Check(AiParsePolicy.LooksLikeIntent("第3节和第5节对调"), "「对调」应进入预筛");
         failed += Check(!AiParsePolicy.LooksLikeIntent("今天作业好多啊"), "普通闲聊不应进入预筛");
         failed += Check(!AiParsePolicy.LooksLikeIntent(""), "空文本不应进入预筛");
+
+        // 是否需要先确认：只有 AI 结果 + （总是确认 或 低置信度/自报歧义）才拦截。
+        failed += Check(!AiParsePolicy.RequiresManualConfirmation(fromAi: true, alwaysConfirm: false, parserNeedsConfirmation: false),
+            "AI 高置信度无歧义 → 直接执行，不弹确认");
+        failed += Check(AiParsePolicy.RequiresManualConfirmation(fromAi: true, alwaysConfirm: false, parserNeedsConfirmation: true),
+            "AI 低置信度/自报歧义 → 必须确认");
+        failed += Check(AiParsePolicy.RequiresManualConfirmation(fromAi: true, alwaysConfirm: true, parserNeedsConfirmation: false),
+            "开启「AI 结果总是先确认」→ 一律确认");
+        failed += Check(!AiParsePolicy.RequiresManualConfirmation(fromAi: false, alwaysConfirm: true, parserNeedsConfirmation: false),
+            "正则解析结果不受 AI 确认设置影响");
+        failed += Check(!new TiaokeSettings().AiConfirmBeforeSend, "新配置默认不强制确认 AI 结果");
 
         return failed;
     }

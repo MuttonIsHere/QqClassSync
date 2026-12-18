@@ -9,6 +9,8 @@ namespace QqClassSync.Services;
 ///   #调课 第1节和第2节都换成自习
 ///   #调课 第3节和第5节互换
 ///   #撤销调课 第3,5节
+/// 触发词兼容常见说法（换课 / 改课 / 串课 / 调换 / 对调 / 互换 …），
+/// 也支持不带触发词、但结构明确的「第3节数学换体育」。
 /// </summary>
 public sealed class TiaokeParser
 {
@@ -20,25 +22,55 @@ public sealed class TiaokeParser
     private const string Part = @"(?:上午|下午|中午|晚上|早上)?";
     // 日期：今天/明天/后天/下周一/12月5日（可省略）
     private const string Date = @"(?:" + RelativeDateResolver.TokenPattern + @")";
-    // 科目：不含空白与标点/数字，长度 1-8
-    private const string Subject = @"[^\s，,。；;、:：!！?？0-9]{1,8}";
+    // 科目：不含空白与标点/数字，长度 1-10
+    private const string Subject = @"[^\s，,。；;、:：!！?？0-9]{1,10}";
+    // 变换动词：长词在前，避免「改上」只吃到「改」、「调换成」只吃到「调」
+    private const string ChangeVerb = @"(?:调换成|调换为|改成|换成|改为|换为|调成|调为|改上|换上|变成|变为|改|换|调)";
+    // 互换动词
+    private const string SwapVerb = @"(?:互换一下|交换一下|对调一下|调换一下|互换位置|调换位置|换位置|换一换|换一下|互换课|交换课|换课|互换|交换|对调|调换|对换)";
 
     private static readonly Regex SinglePattern = new(
-        $@"(?<date>{Date})?\s*(?<part>{Part})\s*第\s*(?<lesson>{Num})\s*节\s*(?<from>{Subject})?\s*(?:改成|换成|改为|换为|调成|改|换)\s*(?<to>{Subject})",
+        $@"(?<date>{Date})?\s*(?<part>{Part})\s*第?\s*(?<lesson>{Num})\s*节[\s:：]*(?:的|课)?\s*(?<from>{Subject})?\s*{ChangeVerb}\s*(?<to>{Subject})",
         RegexOptions.Compiled);
 
     private static readonly Regex PairSamePattern = new(
-        $@"(?<date>{Date})?\s*(?<part>{Part})\s*第\s*(?<a>{Num})\s*节\s*(?:和|与|跟|、)\s*第\s*(?<b>{Num})\s*节\s*(?:都|一起|全部|均)?\s*(?:改成|换成|改为|换为|调成|改|换)\s*(?<to>{Subject})",
+        $@"(?<date>{Date})?\s*(?<part>{Part})\s*第?\s*(?<a>{Num})\s*节\s*(?:和|与|跟|、|及)\s*第?\s*(?<b>{Num})\s*节\s*(?:都|一起|全部|均|全)?\s*{ChangeVerb}\s*(?<to>{Subject})",
         RegexOptions.Compiled);
 
     private static readonly Regex SwapPattern = new(
-        $@"(?<date>{Date})?\s*(?<partA>{Part})\s*第\s*(?<a>{Num})\s*节\s*(?:和|与|跟)\s*(?<partB>{Part})\s*第\s*(?<b>{Num})\s*节\s*(?:互换|交换|对调)",
+        $@"(?<date>{Date})?\s*(?<partA>{Part})\s*第?\s*(?<a>{Num})\s*节\s*(?:的)?(?:[^\s，,。；;、:：!！?？0-9和与跟]{{1,8}}?)?\s*(?:课)?\s*(?:和|与|跟|、)\s*(?<partB>{Part})\s*第?\s*(?<b>{Num})\s*节\s*(?:的)?(?:[^\s，,。；;、:：!！?？0-9和与跟]{{1,8}}?)?\s*(?:课)?\s*{SwapVerb}",
         RegexOptions.Compiled);
 
     // 「体育课改英语」：没有节次的纯文本兜底，执行前由本地课表反查唯一节次；
-    // 只有明确带 #调课 的消息才会走到这里，避免把闲聊里的「作业改成…」当成指令。
+    // 只在命中触发词、或整句结构明确时才会走到这里，避免把闲聊里的「作业改成…」当成指令。
     private static readonly Regex SubjectOnlyPattern = new(
-        $@"^(?:今天|明天|后天|下周[一二三四五六日天])?\s*(?<from>{Subject})\s*(?:课|老师)?\s*(?:上不了|不上了|有事|临时有事)?\s*(?:改成|换成|改为|换为|调成|改|换)\s*(?<to>{Subject})\s*(?:课)?$",
+        $@"^(?<from>{Subject})\s*(?:课|课程|老师)?\s*(?:上不了|不上了|有事|临时有事|来不了|请假)?\s*{ChangeVerb}\s*(?<to>{Subject})\s*(?:课|课程)?$",
+        RegexOptions.Compiled);
+
+    // 「体育课不上了，改上英语」第二段只有动词 + 新科目，原科目从上一段继承。
+    private static readonly Regex SubjectVerbOnlyPattern = new(
+        $@"^(?:那就|那|就)?\s*{ChangeVerb}\s*(?<to>{Subject})\s*(?:课|课程)?$",
+        RegexOptions.Compiled);
+
+    // 单独一段「体育老师下午有事 / 第3节数学不上了 / 体育课不上了」：
+    // 记住原科目（以及可选的节次/时段），供下一段「改上英语」继承。
+    private static readonly Regex OrphanClausePattern = new(
+        $@"^(?:第?\s*(?<lesson>{Num})\s*节\s*(?:的)?)?(?<from>{Subject})\s*(?:课|课程|老师)?\s*(?:上午|下午|中午|晚上|早上|今天|明天)?\s*(?:上不了|不上了|有事|临时有事|来不了|请假)\s*(?:了|啦)?$",
+        RegexOptions.Compiled);
+
+    // 只写了节次的一段（「第3节」/「明天下午第3节」），与下一段「数学改英语」合并成一条。
+    private static readonly Regex LessonOnlyPattern = new(
+        $@"^(?<date>{Date})?\s*(?<part>{Part})\s*第?\s*(?<lesson>{Num})\s*节$",
+        RegexOptions.Compiled);
+
+    // 是否有明确的节次参照（第3节 / 3节）。
+    private static readonly Regex LessonRefPattern = new(
+        $@"第?\s*{Num}\s*节",
+        RegexOptions.Compiled);
+
+    // 疑问/闲聊口吻：没有触发词时，宁可放过也不要把提问当指令。
+    private static readonly Regex QuestionLikePattern = new(
+        @"[?？]|什么|啥|哪一?节|怎么|为什么|是否|吗|呢",
         RegexOptions.Compiled);
 
     // 撤销后的节次列表：第3,5节 / 第3、5节 / 第3节和第5节
@@ -49,11 +81,27 @@ public sealed class TiaokeParser
     private static readonly Regex NumberSplitPattern = new(@"[,，、和与]", RegexOptions.Compiled);
 
     // 撤销指令的触发词。注意「#撤销调课」里并不包含「#调课」，所以要单独识别。
-    private static readonly string[] UndoTokens = ["#撤销调课", "#取消调课", "撤销调课", "取消调课", "撤销换课"];
+    private static readonly string[] UndoTokens =
+    [
+        "#撤销调课", "#取消调课", "#撤销换课", "#取消换课", "#撤销改课", "#取消改课",
+        "撤销调课", "取消调课", "撤销换课", "取消换课", "撤销改课", "取消改课"
+    ];
 
     // 待确认 AI 调课的操作词（只有存在待确认结果时才有意义）。
     private static readonly string[] ConfirmTokens = ["#确认", "#应用"];
     private static readonly string[] AcceptDropTokens = ["#放弃"];
+
+    // 内置触发词：老师常用的调课说法，带不带 # 都认。配置里的关键词会额外叠加。
+    private static readonly string[] BuiltInCommandTokens =
+    [
+        "#换一下课", "#调一下课", "#改一下课", "#串一下课",
+        "#换课表", "#调课表", "#改课表", "#调换课", "#对调课", "#互换课",
+        "#调课", "#换课", "#改课", "#串课", "#代课", "#互换", "#对调", "#调换", "#换课表",
+        "换一下课", "调一下课", "改一下课", "串一下课", "换下课", "调下课", "改下课", "串下课",
+        "换课表", "调课表", "改课表", "换课程", "调课程", "改课程", "换节课",
+        "调换课", "对调课", "互换课", "调换一下", "对调一下", "互换一下",
+        "换课", "调课", "改课", "串课", "代课", "对调", "调换", "互换"
+    ];
 
     /// <summary>是否为「确认应用待处理调课」。</summary>
     public static bool IsConfirmText(string text) =>
@@ -73,17 +121,53 @@ public sealed class TiaokeParser
             return false;
         }
 
-        if (!string.IsNullOrWhiteSpace(keyword) && text.Contains(keyword, StringComparison.Ordinal))
+        var normalized = NormalizeWidth(text);
+        if (IsConfirmText(normalized) || IsDropText(normalized))
         {
             return true;
         }
 
-        if (IsConfirmText(text) || IsDropText(text))
+        if (UndoTokens.Any(token => normalized.Contains(token, StringComparison.Ordinal)))
         {
             return true;
         }
 
-        return UndoTokens.Any(token => text.Contains(token, StringComparison.Ordinal));
+        if (FindTrigger(normalized, keyword) is not null)
+        {
+            return true;
+        }
+
+        return LooksLikeStructuredCommand(normalized);
+    }
+
+    /// <summary>
+    /// 配置里的关键词可以是多个（用逗号/分号/斜杠/空格分隔）；始终叠加内置常见触发词。
+    /// </summary>
+    internal static IReadOnlyList<string> ResolveTriggerTokens(string? keyword)
+    {
+        var tokens = new List<string>();
+        var raw = string.IsNullOrWhiteSpace(keyword) ? "#调课" : keyword;
+        foreach (var part in raw.Split(
+                     [',', '，', ';', '；', '/', '、', '|', '\n', '\r', ' ', '\u3000'],
+                     StringSplitOptions.RemoveEmptyEntries))
+        {
+            var token = NormalizeWidth(part.Trim());
+            if (token.Length > 0 && !tokens.Contains(token, StringComparer.Ordinal))
+            {
+                tokens.Add(token);
+            }
+        }
+
+        foreach (var token in BuiltInCommandTokens)
+        {
+            var normalized = NormalizeWidth(token);
+            if (!tokens.Contains(normalized, StringComparer.Ordinal))
+            {
+                tokens.Add(normalized);
+            }
+        }
+
+        return tokens;
     }
 
     /// <summary>解析调课 / 撤销指令，可能返回多条。</summary>
@@ -94,46 +178,50 @@ public sealed class TiaokeParser
             return TiaokeParseResult.Fail("消息内容为空");
         }
 
+        var rawText = text.Trim();
+        var normalized = NormalizeWidth(text);
+
         // 撤销优先：避免「#撤销调课」被当成普通调课处理。
-        if (UndoTokens.FirstOrDefault(token => text.Contains(token, StringComparison.Ordinal)) is { } undoToken)
+        if (UndoTokens.FirstOrDefault(token => normalized.Contains(token, StringComparison.Ordinal)) is { } undoToken)
         {
-            return ParseUndo(text, undoToken);
+            return ParseUndo(normalized, undoToken, rawText);
         }
 
-        var index = text.IndexOf(keyword, StringComparison.Ordinal);
-        if (index < 0)
+        string payload;
+        var trigger = FindTrigger(normalized, keyword);
+        // 「第3节和第5节互换」里「互换」是动作词而不是前缀触发词：触发词若出现在节次之后，不当作前缀。
+        if (trigger is { } early
+            && LessonRefPattern.Match(normalized) is { Success: true } firstLesson
+            && early.Index > firstLesson.Index)
         {
-            return TiaokeParseResult.Fail($"未找到关键词 {keyword}");
+            trigger = null;
         }
 
-        var payload = text[(index + keyword.Length)..];
-        var segments = payload.Split(['，', ',', '；', ';', '\n', '\r'], StringSplitOptions.RemoveEmptyEntries);
+        if (trigger is { } hit)
+        {
+            payload = normalized[(hit.Index + hit.Length)..];
+        }
+        else if (LooksLikeStructuredCommand(normalized))
+        {
+            // 没有触发词、但结构明确（如「第3节数学换体育」）：剥掉 QQ Toast 的「群聊 发送人：」前缀再解析。
+            payload = StripToastPrefix(normalized);
+        }
+        else
+        {
+            var shown = string.IsNullOrWhiteSpace(keyword) ? "#调课" : keyword;
+            return TiaokeParseResult.Fail($"未找到关键词 {shown}");
+        }
+
+        var segments = SplitSegments(payload);
 
         var commands = new List<TiaokeCommand>();
         string? unsupportedReason = null;
-        foreach (var rawSegment in segments)
+        PendingSubject pending = default;
+
+        foreach (var segment in segments)
         {
-            var segment = rawSegment.Trim();
-            if (segment.Length == 0)
-            {
-                continue;
-            }
-
-            // 1) 两节一起换同一科目：第1节和第2节都换成自习
-            var pairSame = PairSamePattern.Match(segment);
-            if (pairSame.Success
-                && ParseNumber(pairSame.Groups["a"].Value) is { } a1
-                && ParseNumber(pairSame.Groups["b"].Value) is { } b1)
-            {
-                var to = pairSame.Groups["to"].Value.Trim();
-                var part = pairSame.Groups["part"].Value.Trim();
-                var date = pairSame.Groups["date"].Value.Trim();
-                commands.Add(TiaokeCommand.Apply(a1, string.Empty, to, text.Trim(), part, targetDate: date));
-                commands.Add(TiaokeCommand.Apply(b1, string.Empty, to, text.Trim(), part, targetDate: date));
-                continue;
-            }
-
-            // 2) 两节互换：第3节和第5节互换
+            // 1) 两节互换：第3节和第5节互换。必须先于「两节一起换同一科」判断，
+            //    否则「第3节和第5节换一下」会被前者误当成「都换成『一下』」。
             var swap = SwapPattern.Match(segment);
             if (swap.Success
                 && ParseNumber(swap.Groups["a"].Value) is { } a2
@@ -149,16 +237,35 @@ public sealed class TiaokeParser
                     continue;
                 }
 
-                commands.Add(TiaokeCommand.Swap(a2, b2, text.Trim(), swap.Groups["date"].Value.Trim()));
+                commands.Add(TiaokeCommand.Swap(a2, b2, rawText, swap.Groups["date"].Value.Trim()));
+                pending = default;
                 continue;
+            }
+
+            // 2) 两节一起换同一科目：第1节和第2节都换成自习
+            var pairSame = PairSamePattern.Match(segment);
+            if (pairSame.Success
+                && ParseNumber(pairSame.Groups["a"].Value) is { } a1
+                && ParseNumber(pairSame.Groups["b"].Value) is { } b1)
+            {
+                var to = CleanSubject(pairSame.Groups["to"].Value, isFrom: false);
+                var part = pairSame.Groups["part"].Value.Trim();
+                var date = pairSame.Groups["date"].Value.Trim();
+                if (to.Length > 0)
+                {
+                    commands.Add(TiaokeCommand.Apply(a1, string.Empty, to, rawText, part, targetDate: date));
+                    commands.Add(TiaokeCommand.Apply(b1, string.Empty, to, rawText, part, targetDate: date));
+                    pending = default;
+                    continue;
+                }
             }
 
             // 3) 单节调课：第3节 语文改数学
             var single = SinglePattern.Match(segment);
             if (single.Success && ParseNumber(single.Groups["lesson"].Value) is { } lesson)
             {
-                var from = single.Groups["from"].Value.Trim();
-                var to = single.Groups["to"].Value.Trim();
+                var from = CleanSubject(single.Groups["from"].Value, isFrom: true);
+                var to = CleanSubject(single.Groups["to"].Value, isFrom: false);
                 if (to.Length == 0)
                 {
                     continue;
@@ -173,23 +280,69 @@ public sealed class TiaokeParser
                     lesson,
                     from,
                     to,
-                    text.Trim(),
+                    rawText,
                     single.Groups["part"].Value.Trim(),
                     targetDate: single.Groups["date"].Value.Trim()));
+                pending = default;
                 continue;
             }
 
+            // 3.5) 「体育老师下午有事」「第3节数学不上了」：先记住上下文，下一段「改上英语」继承。
+            var orphanSegment = segment;
+            var orphanPart = StripLeadingTime(ref orphanSegment, out var orphanDate);
+            if (OrphanClausePattern.Match(orphanSegment) is { Success: true } orphan)
+            {
+                var candidateFrom = CleanSubject(orphan.Groups["from"].Value, isFrom: true);
+                if (candidateFrom.Length > 0)
+                {
+                    pending = new PendingSubject(
+                        candidateFrom,
+                        ParseNumber(orphan.Groups["lesson"].Value) ?? 0,
+                        orphanPart,
+                        orphanDate);
+                    continue;
+                }
+            }
+
+            if (!string.IsNullOrEmpty(pending.From))
+            {
+                var verbOnly = SubjectVerbOnlyPattern.Match(segment);
+                if (verbOnly.Success)
+                {
+                    var to = CleanSubject(verbOnly.Groups["to"].Value, isFrom: false);
+                    if (to.Length > 0 && !string.Equals(pending.From, to, StringComparison.Ordinal))
+                    {
+                        var pendingDate = !string.IsNullOrEmpty(pending.Date)
+                            ? pending.Date
+                            : RelativeDateResolver.Extract(normalized) ?? string.Empty;
+                        commands.Add(TiaokeCommand.Apply(
+                            pending.Lesson,
+                            pending.From,
+                            to,
+                            rawText,
+                            pending.DayPart,
+                            targetTime: pending.DayPart,
+                            targetDate: pendingDate));
+                        pending = default;
+                        continue;
+                    }
+                }
+
+                pending = default;
+            }
+
             // 4) 纯文本兜底：只说科目、没说节次（「体育课改英语」）。
-            //    只有明确带关键词的消息才走这里，节次交给执行层用当天课表反查。
-            if (!segment.Contains('节') && text.Contains(keyword, StringComparison.Ordinal))
+            //    节次交给执行层用当天课表反查；唯一命中自动执行，多个候选才反问。
+            if (!LessonRefPattern.IsMatch(segment))
             {
                 var subjectSegment = segment;
                 var targetTime = StripLeadingTime(ref subjectSegment, out var dateToken);
+                subjectSegment = StripLeadingFillers(subjectSegment);
                 var subjectOnly = SubjectOnlyPattern.Match(subjectSegment);
                 if (subjectOnly.Success)
                 {
-                    var from = StripSubjectSuffix(StripDayPrefix(subjectOnly.Groups["from"].Value.Trim()));
-                    var to = StripSubjectSuffix(StripDayPrefix(subjectOnly.Groups["to"].Value.Trim()));
+                    var from = CleanSubject(subjectOnly.Groups["from"].Value, isFrom: true);
+                    var to = CleanSubject(subjectOnly.Groups["to"].Value, isFrom: false);
                     if (from.Length > 0
                         && to.Length > 0
                         && !string.Equals(from, to, StringComparison.Ordinal))
@@ -198,12 +351,14 @@ public sealed class TiaokeParser
                             0,
                             from,
                             to,
-                            text.Trim(),
+                            rawText,
                             targetTime: targetTime,
                             targetDate: dateToken));
                     }
                 }
             }
+
+            pending = default;
         }
 
         if (unsupportedReason is not null)
@@ -213,7 +368,8 @@ public sealed class TiaokeParser
 
         if (commands.Count == 0)
         {
-            return TiaokeParseResult.Fail("格式不符，应为「#调课 第X节 原科目改新科目」，多条可用逗号分隔");
+            var shown = string.IsNullOrWhiteSpace(keyword) ? "#调课" : keyword;
+            return TiaokeParseResult.Fail($"格式不符，应为「{shown} 第X节 原科目改新科目」，多条可用逗号分隔");
         }
 
         if (commands.Count > MaxCommandsPerMessage)
@@ -224,21 +380,262 @@ public sealed class TiaokeParser
         return TiaokeParseResult.Ok(commands);
     }
 
+    /// <summary>把一段 payload 切成多条指令；「第3节，数学改英语」这种被逗号断开的先合并。</summary>
+    private static List<string> SplitSegments(string payload)
+    {
+        var parts = payload
+            .Split(['，', ',', '；', ';', '\n', '\r'], StringSplitOptions.RemoveEmptyEntries)
+            .Select(CleanSegment)
+            .Where(s => s.Length > 0)
+            .ToList();
+
+        var merged = new List<string>();
+        for (var i = 0; i < parts.Count; i++)
+        {
+            var current = parts[i];
+            if (LessonOnlyPattern.IsMatch(current) && i + 1 < parts.Count && !LessonRefPattern.IsMatch(parts[i + 1]))
+            {
+                merged.Add(current + " " + parts[i + 1]);
+                i++;
+                continue;
+            }
+
+            if (LessonOnlyPattern.IsMatch(current)
+                && merged.Count > 0
+                && SubjectVerbOnlyPattern.IsMatch(merged[^1])
+                && !LessonRefPattern.IsMatch(merged[^1]))
+            {
+                merged[^1] = current + " " + merged[^1];
+                continue;
+            }
+
+            merged.Add(current);
+        }
+
+        return merged;
+    }
+
+    private static string CleanSegment(string segment)
+    {
+        var s = segment.Trim();
+        s = s.TrimStart('：', ':', '-', '—', '–', '、');
+        return s.Trim();
+    }
+
+    /// <summary>没触发词时，QQ Toast 一般带「群聊 李老师：」前缀；剥掉它再给锚定句式匹配。</summary>
+    private static string StripToastPrefix(string text)
+    {
+        var colon = text.IndexOfAny(['：', ':']);
+        if (colon > 0 && colon <= 28)
+        {
+            var prefix = text[..colon];
+            if (!prefix.Contains('第') && !prefix.Contains('节'))
+            {
+                return text[(colon + 1)..].TrimStart();
+            }
+        }
+
+        return text;
+    }
+
+    /// <summary>没有触发词时，只认「第X节 + 明确变换动词」的结构化指令；提问/闲聊一律放过。</summary>
+    private static bool LooksLikeStructuredCommand(string normalizedText)
+    {
+        if (normalizedText.Length > 160 || QuestionLikePattern.IsMatch(normalizedText))
+        {
+            return false;
+        }
+
+        if (!LessonRefPattern.IsMatch(normalizedText))
+        {
+            return false;
+        }
+
+        return SinglePattern.IsMatch(normalizedText)
+               || PairSamePattern.IsMatch(normalizedText)
+               || SwapPattern.IsMatch(normalizedText);
+    }
+
+    private readonly record struct TriggerHit(int Index, int Length);
+
+    /// <summary>「第3节数学不上了，改上体育」这类跨段指令里，从上一段继承的原科目与节次线索。</summary>
+    private readonly record struct PendingSubject(string From, int Lesson, string DayPart, string Date);
+
+    /// <summary>找触发词：支持用户在设置里配多个关键词、内置常见说法、# 与词之间带空格、全角＃。</summary>
+    private static TriggerHit? FindTrigger(string normalizedText, string? keyword)
+    {
+        TriggerHit? best = null;
+        foreach (var token in ResolveTriggerTokens(keyword))
+        {
+            if (token.Length == 0)
+            {
+                continue;
+            }
+
+            if (token[0] == '#')
+            {
+                var rest = token[1..];
+                if (rest.Length == 0)
+                {
+                    continue;
+                }
+
+                var from = 0;
+                while (from < normalizedText.Length)
+                {
+                    var hash = normalizedText.IndexOf('#', from);
+                    if (hash < 0)
+                    {
+                        break;
+                    }
+
+                    var cursor = hash + 1;
+                    while (cursor < normalizedText.Length && char.IsWhiteSpace(normalizedText[cursor]))
+                    {
+                        cursor++;
+                    }
+
+                    if (cursor + rest.Length <= normalizedText.Length
+                        && string.CompareOrdinal(normalizedText, cursor, rest, 0, rest.Length) == 0)
+                    {
+                        Consider(hash, cursor + rest.Length - hash);
+                        break;
+                    }
+
+                    from = hash + 1;
+                }
+            }
+            else
+            {
+                var index = normalizedText.IndexOf(token, StringComparison.Ordinal);
+                if (index >= 0)
+                {
+                    Consider(index, token.Length);
+                }
+            }
+        }
+
+        return best;
+
+        void Consider(int index, int length)
+        {
+            if (best is null
+                || index < best.Value.Index
+                || (index == best.Value.Index && length > best.Value.Length))
+            {
+                best = new TriggerHit(index, length);
+            }
+        }
+    }
+
+    /// <summary>全角字符归一化（保持字符串长度不变，方便按索引切原文）。</summary>
+    private static string NormalizeWidth(string value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
+        }
+
+        var chars = value.ToCharArray();
+        for (var i = 0; i < chars.Length; i++)
+        {
+            var ch = chars[i];
+            if (ch == '＃')
+            {
+                chars[i] = '#';
+            }
+            else if (ch is >= '０' and <= '９')
+            {
+                chars[i] = (char)('0' + (ch - '０'));
+            }
+            else if (ch is >= 'Ａ' and <= 'Ｚ')
+            {
+                chars[i] = (char)('A' + (ch - 'Ａ'));
+            }
+            else if (ch is >= 'ａ' and <= 'ｚ')
+            {
+                chars[i] = (char)('a' + (ch - 'ａ'));
+            }
+        }
+
+        return new string(chars);
+    }
+
+    /// <summary>去掉整句开头的客套/把字句（「请帮我把…」→「…」），只剥一层层前缀词。</summary>
+    private static string StripLeadingFillers(string value)
+    {
+        var text = value.TrimStart();
+        var fillers = new[] { "麻烦", "帮忙", "帮我", "给我", "请", "把", "将", "给" };
+        var changed = true;
+        while (changed)
+        {
+            changed = false;
+            foreach (var filler in fillers)
+            {
+                if (text.StartsWith(filler, StringComparison.Ordinal))
+                {
+                    text = text[filler.Length..].TrimStart();
+                    changed = true;
+                    break;
+                }
+            }
+        }
+
+        return text;
+    }
+
     /// <summary>去掉「今天/明天」前缀，避免被当成科目名的一部分。</summary>
     private static string StripDayPrefix(string value) =>
         value.StartsWith("今天", StringComparison.Ordinal) ? value[2..]
         : value.StartsWith("明天", StringComparison.Ordinal) ? value[2..]
         : value;
 
-    /// <summary>去掉纯文本里的「课/老师」后缀（「体育课」→「体育」），避免进匹配时多一个字。</summary>
-    private static string StripSubjectSuffix(string value)
+    /// <summary>规整科目文本：去标点/语气词、去「课/课程/老师」后缀、去前导「的」。</summary>
+    private static string CleanSubject(string? raw, bool isFrom)
     {
-        if (value.EndsWith("老师", StringComparison.Ordinal) && value.Length > 2)
+        var s = (raw ?? string.Empty).Trim().Trim(
+            '：', ':', '，', ',', '。', '.', '；', ';', '、', ' ', '\u3000', '!', '！', '?', '？');
+        while (s.Length > 0 && s[0] == '的')
         {
-            return value[..^2];
+            s = s[1..].TrimStart();
         }
 
-        return value.EndsWith('课') && value.Length > 1 ? value[..^1] : value;
+        const string particles = "吧啦了哦呀啊呗嘛呢";
+        while (s.Length > 1 && particles.Contains(s[^1]))
+        {
+            s = s[..^1];
+        }
+
+        if (s.EndsWith("课程", StringComparison.Ordinal) && s.Length > 2)
+        {
+            s = s[..^2];
+        }
+        else if (s.EndsWith('课') && s.Length > 1)
+        {
+            s = s[..^1];
+        }
+
+        if (isFrom && s.EndsWith("老师", StringComparison.Ordinal) && s.Length > 2)
+        {
+            s = s[..^2];
+        }
+
+        s = s.Trim();
+        if (s.Length == 0
+            || s.Contains("什么", StringComparison.Ordinal)
+            || s.Contains("啥", StringComparison.Ordinal)
+            || s.Contains("哪", StringComparison.Ordinal)
+            || s.Contains("怎么", StringComparison.Ordinal)
+            || s.Contains("为什么", StringComparison.Ordinal)
+            || s.Contains("谁", StringComparison.Ordinal)
+            || s.Contains("吗", StringComparison.Ordinal)
+            || s.Contains("呢", StringComparison.Ordinal))
+        {
+            // 「第3节改成什么」「换成哪个」不是指令，别把疑问词当科目。
+            return string.Empty;
+        }
+
+        return s;
     }
 
     /// <summary>
@@ -248,7 +645,7 @@ public sealed class TiaokeParser
     private static string StripLeadingTime(ref string value, out string dateToken)
     {
         dateToken = string.Empty;
-        var text = value.TrimStart();
+        var text = StripLeadingFillers(value.TrimStart());
 
         // 日期词只在开头才算数，避免把科目名里的字当成日期。
         if (RelativeDateResolver.Extract(text) is { } matchedDate
@@ -280,9 +677,10 @@ public sealed class TiaokeParser
         return string.Empty;
     }
 
-    private static TiaokeParseResult ParseUndo(string text, string undoToken)
+    private static TiaokeParseResult ParseUndo(string normalizedText, string undoToken, string rawText)
     {
-        var tail = text[(text.IndexOf(undoToken, StringComparison.Ordinal) + undoToken.Length)..];
+        var index = normalizedText.IndexOf(undoToken, StringComparison.Ordinal);
+        var tail = normalizedText[(index + undoToken.Length)..];
         var dateToken = RelativeDateResolver.Extract(tail) ?? string.Empty;
 
         var lessons = new List<int>();
@@ -300,10 +698,10 @@ public sealed class TiaokeParser
         var distinct = lessons.Distinct().OrderBy(x => x).ToList();
         if (distinct.Count == 0)
         {
-            return TiaokeParseResult.Ok(TiaokeCommand.Undo(0, text.Trim(), dateToken));
+            return TiaokeParseResult.Ok(TiaokeCommand.Undo(0, rawText, dateToken));
         }
 
-        return TiaokeParseResult.Ok(distinct.Select(l => TiaokeCommand.Undo(l, text.Trim(), dateToken)).ToList());
+        return TiaokeParseResult.Ok(distinct.Select(l => TiaokeCommand.Undo(l, rawText, dateToken)).ToList());
     }
 
     /// <summary>支持阿拉伯数字与中文数字（一、二、两、十、十二、二十等）。</summary>

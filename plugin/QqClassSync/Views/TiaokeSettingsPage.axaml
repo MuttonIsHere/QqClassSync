@@ -45,10 +45,11 @@
 
             <controls:SettingsExpander IconSource="{ci:FluentIconSource Glyph=&#xE70F;}"
                                        Header="触发关键词"
-                                       Description="消息里包含这个词才会被解析，默认 #调课">
+                                       Description="可填多个（逗号分隔）；默认 #调课，并内置兼容 换课/改课/串课/调换/对调/互换 等说法，也能识别「第3节数学换体育」">
                 <controls:SettingsExpander.Footer>
                     <TextBox Text="{Binding Keyword, Mode=TwoWay}"
-                             Width="160"
+                             Width="220"
+                             Watermark="默认 #调课（可多个，逗号分隔）"
                              HorizontalAlignment="Right" />
                 </controls:SettingsExpander.Footer>
             </controls:SettingsExpander>
@@ -196,8 +197,8 @@
             </controls:SettingsExpander>
 
             <controls:SettingsExpander IconSource="{ci:FluentIconSource Glyph=&#xE8D7;}"
-                                       Header="发送前确认"
-                                       Description="AI 解析出的调课只提醒、不直接执行（防误判，也少把消息发出去）">
+                                       Header="AI 结果总是先确认"
+                                       Description="关闭时：高置信度且无歧义的 AI 结果直接执行，低置信度/有歧义/多候选才确认；打开后一律先确认">
                 <controls:SettingsExpander.Footer>
                     <ToggleSwitch IsChecked="{Binding AiConfirmBeforeSend, Mode=TwoWay}" />
                 </controls:SettingsExpander.Footer>

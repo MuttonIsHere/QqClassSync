@@ -56,6 +56,22 @@ internal static class SettingsTests
             failed += Check(AiParsePolicy.IsConfigured(custom.AiEnabled, custom.AiApiKey, custom.AiBaseUrl, custom.AiModel),
                 "自定义厂商配置被视为可用");
 
+            // 4.5) v2.2.3 配置迁移：旧配置里的 AiConfirmBeforeSend=true 视为旧默认值，升级后自动改为 false；
+            //      新版本里用户显式打开的 true 必须保留。
+            var legacyConfirmDir = Path.Combine(dir, "legacy-confirm");
+            Directory.CreateDirectory(legacyConfirmDir);
+            File.WriteAllText(Path.Combine(legacyConfirmDir, "Settings.json"),
+                "{\"AiEnabled\":true,\"AiConfirmBeforeSend\":true,\"Keyword\":\"#调课\"}");
+            var legacyConfirm = TiaokeSettings.Load(legacyConfirmDir);
+            failed += Check(!legacyConfirm.AiConfirmBeforeSend, "旧配置的「发送前确认=true」升级时迁移为关闭（明确结果自动执行）");
+
+            var explicitConfirmDir = Path.Combine(dir, "explicit-confirm");
+            Directory.CreateDirectory(explicitConfirmDir);
+            File.WriteAllText(Path.Combine(explicitConfirmDir, "Settings.json"),
+                "{\"AiEnabled\":true,\"SettingsSchema\":2,\"AiConfirmBeforeSend\":true}");
+            var explicitConfirm = TiaokeSettings.Load(explicitConfirmDir);
+            failed += Check(explicitConfirm.AiConfirmBeforeSend, "新版本里用户显式打开的「总是先确认」会被保留");
+
             // 4) 旧配置迁移：没有 AiModel 字段 + DeepSeek 地址 → 自动补 deepseek-chat
             var legacyDir = Path.Combine(dir, "legacy-deepseek");
             Directory.CreateDirectory(legacyDir);

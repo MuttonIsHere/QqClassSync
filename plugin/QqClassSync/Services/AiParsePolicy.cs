@@ -22,15 +22,27 @@ public static class AiParsePolicy
     /// </summary>
     private static readonly string[] IntentHints =
     [
-        "调课", "换课", "代课", "改课", "课改", "调到", "换到", "换成", "改成",
-        "不上", "上不了", "来上", "来代", "来教", "顶课", "代上",
-        "调一下", "换一下", "这节课", "上一节"
+        "调课", "换课", "代课", "改课", "课改", "串课", "对调", "调换", "互换",
+        "换一下课", "调一下课", "改一下课", "串一下课", "换下课", "调下课", "串下课", "换节课",
+        "调到", "换到", "换成", "改成", "改上", "换为", "改为", "调成",
+        "不上", "上不了", "来不了", "来上", "来代", "来教", "顶课", "代上",
+        "请假", "换老师", "调一下", "换一下", "这节课", "上一节"
     ];
 
     /// <summary>这条消息看起来像不像「调课意图」（用于决定要不要调用 AI）。</summary>
     public static bool LooksLikeIntent(string? text) =>
         !string.IsNullOrWhiteSpace(text)
         && IntentHints.Any(hint => text.Contains(hint, StringComparison.Ordinal));
+
+    /// <summary>
+    /// 是否需要「先确认再执行」。
+    /// 只有 AI 解析结果才可能进入确认；正则命中直接按 AutoApply 执行。
+    /// AI 解析结果仅在以下情况需要确认：用户设置了「AI 结果总是先确认」，或模型自评低置信度/自报歧义
+    /// （<c>parserNeedsConfirmation</c>）。高置信度、无歧义的结果直接执行；
+    /// 执行层若发现节次有多个候选，仍会走澄清反问，不会瞎猜。
+    /// </summary>
+    public static bool RequiresManualConfirmation(bool fromAi, bool alwaysConfirm, bool parserNeedsConfirmation) =>
+        fromAi && (alwaysConfirm || parserNeedsConfirmation);
 
     /// <summary>
     /// 只有「开关打开 + API Key 非空 + Base URL 是有效 http(s) 地址 + 模型名称非空」四者同时满足，

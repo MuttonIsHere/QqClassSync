@@ -80,9 +80,22 @@ public partial class TiaokeSettings : ObservableObject
     [ObservableProperty]
     private string _aiModel = string.Empty;
 
-    /// <summary>AI 解析出的结果是否要先确认再执行（默认开启，隐私/误判保护）。</summary>
+    /// <summary>
+    /// 配置架构版本。v2.2.3 起为 2：旧版本（&lt; 2）里「发送前确认」默认是开，
+    /// 升级时一次性迁移为「总是先确认=关」（明确结果自动执行）；之后用户再手动打开会保留。
+    /// </summary>
     [ObservableProperty]
-    private bool _aiConfirmBeforeSend = true;
+    private int _settingsSchema;
+
+    private const int CurrentSettingsSchema = 2;
+
+    /// <summary>
+    /// AI 解析出的结果是否「总是」要先确认再执行。
+    /// 默认关闭：高置信度且无歧义的结果直接执行；低置信度、自报歧义或节次多候选时仍会强制确认/反问。
+    /// 打开后，即使结果明确也先弹确认（适合对误判非常敏感的群）。
+    /// </summary>
+    [ObservableProperty]
+    private bool _aiConfirmBeforeSend;
 
     /// <summary>
     /// 是否启用前置课程偏移（Pre-class shift）。默认关闭。
@@ -154,6 +167,7 @@ public partial class TiaokeSettings : ObservableObject
                 if (loaded is not null)
                 {
                     ApplyLegacyModelMigration(json, loaded);
+                    ApplyLegacyConfirmMigration(loaded);
                     settings = loaded;
                 }
             }
@@ -196,6 +210,7 @@ public partial class TiaokeSettings : ObservableObject
             }
 
             ApplyLegacyModelMigration(json, loaded);
+            ApplyLegacyConfirmMigration(loaded);
             loaded.Normalize();
             CopyFrom(loaded);
             _lastLoadedWriteTimeUtc = info.LastWriteTimeUtc;
@@ -221,6 +236,7 @@ public partial class TiaokeSettings : ObservableObject
         AiApiKey = other.AiApiKey;
         AiBaseUrl = other.AiBaseUrl;
         AiModel = other.AiModel;
+        SettingsSchema = other.SettingsSchema;
         AiConfirmBeforeSend = other.AiConfirmBeforeSend;
         PreClassOffsetEnabled = other.PreClassOffsetEnabled;
         PreClassLabel = other.PreClassLabel;
@@ -266,6 +282,20 @@ public partial class TiaokeSettings : ObservableObject
         }
     }
 
+    /// <summary>
+    /// 旧版本（没有 SettingsSchema 字段或版本 &lt; 2）的「发送前确认」是默认开启的，
+    /// 导致即使 AI 高置信度、课表里没有重复课程，也要人工确认后才执行。
+    /// 升级时迁移为「总是先确认 = 关」；新版本里用户手动打开的值不会再被覆盖。
+    /// </summary>
+    private static void ApplyLegacyConfirmMigration(TiaokeSettings settings)
+    {
+        if (settings.SettingsSchema < CurrentSettingsSchema)
+        {
+            settings.AiConfirmBeforeSend = false;
+            settings.SettingsSchema = CurrentSettingsSchema;
+        }
+    }
+
     public void Normalize()
     {
         if (string.IsNullOrWhiteSpace(Keyword))
@@ -297,6 +327,7 @@ public partial class TiaokeSettings : ObservableObject
             Directory.CreateDirectory(directory);
         }
 
+        SettingsSchema = CurrentSettingsSchema;
         File.WriteAllText(FilePath, JsonSerializer.Serialize(this, JsonOptions));
         _lastLoadedWriteTimeUtc = new FileInfo(FilePath).LastWriteTimeUtc;
     }

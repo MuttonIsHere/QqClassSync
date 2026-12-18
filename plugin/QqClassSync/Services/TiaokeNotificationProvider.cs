@@ -389,9 +389,9 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
             return;
         }
 
-        // AI 解析的结果默认要先确认（防误判/防把闲聊当调课）：先挂起，再交给胶囊。
-        // 另外：模型自评置信度低或自报歧义时，即使设置里关了「发送前确认」，也必须确认一次。
-        if (fromAi && (_settings.AiConfirmBeforeSend || parse.NeedsConfirmation))
+        // AI 解析的结果：只在用户设置「总是先确认」、模型低置信度或自报歧义时挂起；
+        // 高置信度且无歧义的结果直接执行（执行层遇到多候选节次仍会弹澄清，不会瞎猜）。
+        if (AiParsePolicy.RequiresManualConfirmation(fromAi, _settings.AiConfirmBeforeSend, parse.NeedsConfirmation))
         {
             _pendingCommands = commands;
             _pendingSource = source;
