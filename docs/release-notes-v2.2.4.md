@@ -37,7 +37,7 @@
 - 构建：两个插件均 **0 warning / 0 error**。
 - 包校验：
   - `QqClassSync.cipx`：**180,857 B**，SHA256 `129511be655a717d4d03ad21ad6f9a284d3a4d817336c32bc586095820ed93eb`；包内 DLL SHA256 `85cbf215d4b3ec41a47c66c2574d5bd07aefa54aab285531109988654ed59f29`（构建/包内/已部署三处一致）。
-  - `XiaoChengLink.cipx`：**181,211 B**，SHA256 `82a7d23bd06d7fe03540c626a19aa77e609a8a5de919673043a8eacaa36ea574`；包内 DLL SHA256 `1e5c1e762f0e9033b9611411162220248bb341acfd0fd31275a90c1b9e3ea9ee`；包内 `read-message.ps1` 与工程一致（`245b0d03…`）。
+  - `XiaoChengLink.cipx`：**181,375 B**，SHA256 `c5bfe634f6c3bd25b973ccde9f5e9448f080456ce358d17d833b578365381600`；包内 DLL SHA256 `c677e40fee4c7e2f98163f3ba745075747f04d4a2fe01ad0d792030e098a4b49`；包内 `read-message.ps1` 与工程一致（`245b0d03…`）。
 - `read-message.ps1` 多消息实测：在临时库副本插入两条 `ClassNotice`（12 秒前、5 秒前），脚本返回 `ok=true`、`messages` 按时间升序包含两条，顶层字段为最新一条。
 - 宿主重启日志确认加载 `不想换课表(qq.classsync,2.2.4.0)` 与 `小橙看班联动(xiaocheng.link,2.1.6.0)`；无本插件异常。
 
