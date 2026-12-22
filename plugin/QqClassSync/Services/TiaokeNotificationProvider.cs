@@ -48,6 +48,13 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
     private bool _aiUnconfiguredLogged;
     private string _currentSender = string.Empty;
 
+    // 识别不了 → 手动介入窗口（按钮式）。队列与窗口状态用 _manualFixLock 保护。
+    private readonly object _manualFixLock = new();
+    private readonly Queue<ManualFixTask> _manualFixQueue = new();
+    private Views.ManualFixWindow? _manualFixWindow;
+    private bool _manualFixShowing;
+    private string _manualFixActiveText = string.Empty;
+
     /// <summary>上课/考试期间攒下的待确认请求，下课后按顺序弹。</summary>
     private readonly List<ConfirmationRequest> _deferred = [];
 
@@ -58,6 +65,9 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
         TiaokeClarification Request,
         string Source,
         DateTime ExpiresAt);
+
+    /// <summary>一条没识别出来、等待手动介入的通知。</summary>
+    private sealed record ManualFixTask(string Text, string Source, string Sender);
 
     /// <summary>其它插件（如「小橙看班联动」）转发进来的消息队列。</summary>
     private readonly ConcurrentQueue<(string Text, string Source)> _externalInbox = new();
@@ -124,6 +134,7 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
 
         TiaokeLog.Info(_logger, "不想换课表正在停止…");
         CloseCapsule();
+        CloseManualFix();
         await cts.CancelAsync();
         try
         {
@@ -157,6 +168,9 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
 
                 // 上课/考试结束后，把攒下的确认请求放出来。
                 FlushDeferredIfReady();
+
+                // 识别失败攒下的手动介入请求：没在静默、且没有窗口在处理时弹下一个。
+                TryShowNextManualFix();
 
                 if (!_settings.Enabled)
                 {
@@ -342,6 +356,13 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
         var aiCandidate = aiReady && looksLikeIntent;
         if (!mentionsCommand && !aiCandidate)
         {
+            // 识别不了别吞掉：像调课（或外部正式通知带调课线索）就弹按钮让老师手动介入。
+            if (ManualFixPolicy.ShouldOfferManualFix(text, isExternal, mentionsCommand, looksLikeIntent))
+            {
+                EnqueueManualFix(text, source, _currentSender, "未命中触发词 / 句式");
+                return;
+            }
+
             if (isExternal)
             {
                 TiaokeLog.Info(_logger, "外部消息未命中调课触发词 / 句式，已忽略（来源：{Source}）", source);
@@ -375,6 +396,13 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
             if (mentionsCommand || isExternal)
             {
                 TiaokeLog.Warn(_logger, "调课解析失败（来源：{Source}）：{Reason}", source, parse.Reason);
+            }
+
+            // 识别不了别只弹一条没有按钮的提示：弹出手动介入窗口，让老师点两下自己改。
+            if (ManualFixPolicy.ShouldOfferManualFix(text, isExternal, mentionsCommand, looksLikeIntent))
+            {
+                EnqueueManualFix(text, source, _currentSender, aiFailureReason ?? parse.Reason);
+                return;
             }
 
             if (aiFailureReason is not null)
@@ -488,12 +516,13 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
     private async Task<bool> ApplyCommandsAndNotifyAsync(
         IReadOnlyList<TiaokeCommand> commands,
         string source,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? senderOverride = null)
     {
         BatchPatchOutcome outcome;
         try
         {
-            outcome = await Dispatcher.UIThread.InvokeAsync(() => ExecuteOnUiThread(commands, source));
+            outcome = await Dispatcher.UIThread.InvokeAsync(() => ExecuteOnUiThread(commands, source, senderOverride));
         }
         catch (Exception ex)
         {
@@ -585,7 +614,7 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
     }
 
     /// <summary>在 UI 线程内执行：撤销 + 调课/互换，汇总成「部分成功」结果。</summary>
-    private BatchPatchOutcome ExecuteOnUiThread(IReadOnlyList<TiaokeCommand> commands, string source)
+    private BatchPatchOutcome ExecuteOnUiThread(IReadOnlyList<TiaokeCommand> commands, string source, string? senderOverride = null)
     {
         var applied = new List<string>();
         var failures = new List<string>();
@@ -608,7 +637,7 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
         TiaokeClarification? clarification = null;
         if (workCommands.Count > 0)
         {
-            var applyOutcome = _patcher.ApplyBatch(workCommands, source, _currentSender);
+            var applyOutcome = _patcher.ApplyBatch(workCommands, source, senderOverride ?? _currentSender);
             applied.AddRange(applyOutcome.Applied);
             failures.AddRange(applyOutcome.Failures);
             clarification = applyOutcome.Clarification;
@@ -840,11 +869,11 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
         PopAndShowNext();
     }
 
-    private async Task ApplyCommandsAndReportAsync(IReadOnlyList<TiaokeCommand> commands, string source)
+    private async Task ApplyCommandsAndReportAsync(IReadOnlyList<TiaokeCommand> commands, string source, string? sender = null)
     {
         try
         {
-            await ApplyCommandsAndNotifyAsync(commands, source, CancellationToken.None);
+            await ApplyCommandsAndNotifyAsync(commands, source, CancellationToken.None, sender);
         }
         catch (Exception ex)
         {
@@ -1007,6 +1036,207 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
         catch
         {
             // 窗口已经关掉或还没显示完成，忽略即可。
+        }
+    }
+
+    // ── 识别失败：手动介入窗口（按钮） ─────────────────────────────────────
+
+    /// <summary>
+    /// 把一条「没识别出来」的通知排进手动介入队列；同一文本正在显示 / 已排队时不重复弹。
+    /// 上课 / 考试期间只排队，结束后由每轮轮询的 TryShowNextManualFix 弹出。
+    /// </summary>
+    private void EnqueueManualFix(string text, string source, string sender, string reason)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return;
+        }
+
+        var trimmed = text.Trim();
+        lock (_manualFixLock)
+        {
+            if (_manualFixShowing && string.Equals(_manualFixActiveText, trimmed, StringComparison.Ordinal))
+            {
+                TiaokeLog.Info(_logger, "同一通知已进入手动介入，忽略重复提交（来源：{Source}）", source);
+                return;
+            }
+
+            if (_manualFixQueue.Any(item => string.Equals(item.Text, trimmed, StringComparison.Ordinal)))
+            {
+                TiaokeLog.Info(_logger, "同一通知已在手动介入队列，忽略重复提交（来源：{Source}）", source);
+                return;
+            }
+
+            _manualFixQueue.Enqueue(new ManualFixTask(trimmed, source, sender));
+        }
+
+        TiaokeLog.Info(_logger, "自动识别失败（{Reason}），已安排手动介入（来源：{Source}）：{Preview}",
+            reason, source, Preview(text));
+        TryShowNextManualFix();
+    }
+
+    /// <summary>队列里有待介入请求、没有窗口在处理、且不在上课 / 考试静默期时，弹下一个。</summary>
+    private void TryShowNextManualFix()
+    {
+        lock (_manualFixLock)
+        {
+            if (_manualFixShowing || _manualFixQueue.Count == 0)
+            {
+                return;
+            }
+        }
+
+        if (GetQuietReason() is not null)
+        {
+            return;
+        }
+
+        ManualFixTask task;
+        lock (_manualFixLock)
+        {
+            if (_manualFixShowing || _manualFixQueue.Count == 0)
+            {
+                return;
+            }
+
+            _manualFixShowing = true;
+            task = _manualFixQueue.Dequeue();
+            _manualFixActiveText = task.Text;
+        }
+
+        var captured = task;
+        Dispatcher.UIThread.Post(() => ShowManualFixWindow(captured));
+    }
+
+    /// <summary>在 UI 线程构造并显示手动介入窗口（列出原文 + 今天节次 + 科目按钮）。</summary>
+    private void ShowManualFixWindow(ManualFixTask task)
+    {
+        var shown = false;
+        try
+        {
+            var lessons = _patcher.GetTodayLessonOptions();
+            if (lessons.Count == 0)
+            {
+                TiaokeLog.Warn(_logger, "无法手动介入：今天没有可用课表（来源：{Source}）", task.Source);
+                Show("调课待人工处理", $"{Prefix(task.Source)}收到一条没看懂的调课通知，但今天没有可用课表，无法手动选择。");
+                return;
+            }
+
+            var subjects = _patcher.GetSubjectCatalog()
+                .Select(candidate => candidate.Name?.Trim() ?? string.Empty)
+                .Where(name => name.Length > 0)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
+            var window = new Views.ManualFixWindow(
+                task.Text,
+                task.Source,
+                DateTime.Now.AddMinutes(10),
+                lessons,
+                subjects,
+                choice => OnManualFixResolved(task, choice));
+            window.Closed += (_, _) => OnManualFixWindowClosed(window);
+            _manualFixWindow = window;
+            window.Show();
+            shown = true;
+            TiaokeLog.Info(_logger, "手动介入窗口已弹出（来源：{Source}，今天 {Count} 节课）", task.Source, lessons.Count);
+        }
+        catch (Exception ex)
+        {
+            TiaokeLog.Warn(_logger, ex, "手动介入窗口显示失败，回退文字提醒");
+            Show("调课待人工处理", $"{Prefix(task.Source)}没看懂这条通知，手动选择窗也弹不出来，详情见 ClassIsland 日志。");
+        }
+        finally
+        {
+            if (!shown)
+            {
+                FinishManualFixWindow();
+            }
+        }
+    }
+
+    /// <summary>窗口关闭（选中执行 / 忽略 / 超时）后重置状态，并继续处理队列里的下一条。</summary>
+    private void OnManualFixWindowClosed(Views.ManualFixWindow window)
+    {
+        if (!ReferenceEquals(_manualFixWindow, window))
+        {
+            return;
+        }
+
+        _manualFixWindow = null;
+        lock (_manualFixLock)
+        {
+            _manualFixShowing = false;
+            _manualFixActiveText = string.Empty;
+        }
+
+        TryShowNextManualFix();
+    }
+
+    /// <summary>窗口没能显示出来时的兜底：释放「正在显示」标记，避免队列卡死。</summary>
+    private void FinishManualFixWindow()
+    {
+        _manualFixWindow = null;
+        lock (_manualFixLock)
+        {
+            _manualFixShowing = false;
+            _manualFixActiveText = string.Empty;
+        }
+
+        Dispatcher.UIThread.Post(TryShowNextManualFix);
+    }
+
+    /// <summary>手动介入窗口的回调：选中节次 + 目标科目 → 立即执行；忽略 / 超时 → 不改课表。</summary>
+    private void OnManualFixResolved(ManualFixTask task, ManualFixChoice? choice)
+    {
+        if (choice is null)
+        {
+            TiaokeLog.Info(_logger, "手动介入已忽略或超时，未改课表（来源：{Source}）：{Preview}", task.Source, Preview(task.Text));
+            return;
+        }
+
+        TiaokeLog.Info(_logger, "手动介入：第 {Lesson} 节 {From}→{To}（来源：{Source}）",
+            choice.Lesson, choice.FromSubject, choice.ToSubject, task.Source);
+        var command = TiaokeCommand.Apply(choice.Lesson, choice.FromSubject, choice.ToSubject, task.Text);
+        _ = ApplyCommandsAndReportAsync(new[] { command }, task.Source, task.Sender);
+    }
+
+    /// <summary>随插件停止一起关闭手动介入窗口，并清空未处理的队列。</summary>
+    private void CloseManualFix()
+    {
+        lock (_manualFixLock)
+        {
+            _manualFixQueue.Clear();
+            _manualFixShowing = false;
+            _manualFixActiveText = string.Empty;
+        }
+
+        var window = _manualFixWindow;
+        _manualFixWindow = null;
+        if (window is null)
+        {
+            return;
+        }
+
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            CloseWindow(window);
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(() => CloseWindow(window));
+        }
+    }
+
+    private static void CloseWindow(Views.ManualFixWindow window)
+    {
+        try
+        {
+            window.Close();
+        }
+        catch
+        {
+            // 窗口已关闭或还没显示完成，忽略。
         }
     }
 

@@ -103,6 +103,10 @@ internal static class Program
         _failed += AiHttpIntegrationTests.Run();
 
         Console.WriteLine();
+        Console.WriteLine("=== 识别失败手动介入判定 ===");
+        _failed += ManualFixPolicyTests.Run();
+
+        Console.WriteLine();
         Console.WriteLine(_failed == 0 ? "全部用例通过" : $"有 {_failed} 个用例失败");
         return _failed == 0 ? 0 : 1;
     }

@@ -62,6 +62,42 @@ public sealed class TempClassPlanPatcher(
     /// <summary>最近 N 条调课记录（胶囊历史面板用）。</summary>
     public IReadOnlyList<LessonPatchRecord> GetRecentPatches(int count = 5) => journal.Recent(count);
 
+    /// <summary>
+    /// 手动介入窗口用：今天课表里每个节次的当前科目（按老师口径的节次 + 时段标签）。
+    /// 读不到课表 / 今天没排课返回空列表，调用方据此给出明确提示。
+    /// </summary>
+    public IReadOnlyList<ManualFixLessonOption> GetTodayLessonOptions()
+    {
+        lock (_sync)
+        {
+            try
+            {
+                var today = timeService.GetCurrentLocalDateTime().Date;
+                var plan = lessonsService.GetClassPlanByDate(today, out _);
+                if (plan is null)
+                {
+                    return Array.Empty<ManualFixLessonOption>();
+                }
+
+                var profile = profileService.Profile;
+                var offset = PreClassShift.ResolveOffset(settings.PreClassOffsetEnabled);
+                var timetable = BuildTimetable(profile, plan, BuildSlots(plan, offset), offset);
+                return timetable
+                    .Where(item => !string.IsNullOrWhiteSpace(item.SubjectName))
+                    .Select(item => new ManualFixLessonOption(
+                        item.Lesson,
+                        item.SubjectName,
+                        LessonDisambiguator.Describe(item)))
+                    .ToList();
+            }
+            catch (Exception ex)
+            {
+                TiaokeLog.Warn(logger, ex, "读取今日节次失败（手动介入）");
+                return Array.Empty<ManualFixLessonOption>();
+            }
+        }
+    }
+
     private BatchPatchOutcome ApplyBatchCore(IReadOnlyList<TiaokeCommand> commands)
     {
         var applied = new List<string>();
