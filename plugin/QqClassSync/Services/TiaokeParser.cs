@@ -24,13 +24,30 @@ public sealed class TiaokeParser
     private const string Date = @"(?:" + RelativeDateResolver.TokenPattern + @")";
     // 科目：不含空白与标点/数字，长度 1-10
     private const string Subject = @"[^\s，,。；;、:：!！?？0-9]{1,10}";
+    // 老师前面的科目：不能吞进「老师/来/上/去/代」等动词字，避免把「体育老师来上」拆成 to=体育老师来
+    private const string TeacherSubject = @"[^\s，,。；;、:：!！?？0-9老师来上去代请让由叫]{1,10}";
     // 变换动词：长词在前，避免「改上」只吃到「改」、「调换成」只吃到「调」
     private const string ChangeVerb = @"(?:调换成|调换为|改成|换成|改为|换为|调成|调为|改上|换上|变成|变为|改|换|调)";
     // 互换动词
     private const string SwapVerb = @"(?:互换一下|交换一下|对调一下|调换一下|互换位置|调换位置|换位置|换一换|换一下|互换课|交换课|换课|互换|交换|对调|调换|对换)";
 
     private static readonly Regex SinglePattern = new(
-        $@"(?<date>{Date})?\s*(?<part>{Part})\s*第?\s*(?<lesson>{Num})\s*节[\s:：]*(?:的|课)?\s*(?<from>{Subject})?\s*{ChangeVerb}\s*(?<to>{Subject})",
+        $@"(?<date>{Date})?\s*(?<part>{Part})\s*第?\s*(?<lesson>{Num})\s*节[\s:：]*(?:课)?\s*(?:的)?\s*(?<from>{Subject})?\s*{ChangeVerb}\s*(?<to>{Subject})",
+        RegexOptions.Compiled);
+
+    // 「第3节上英语」：没有写改/换动词，只在有触发词或来源是正式通知（小橙看班）时启用，避免把随便一句课表描述当指令。
+    private static readonly Regex AttendPattern = new(
+        $@"(?<date>{Date})?\s*(?<part>{Part})\s*第?\s*(?<lesson>{Num})\s*节\s*(?:课)?\s*(?:的)?\s*(?<from>{Subject})?\s*(?:改上|换上|就上|直接上|(?<![不没])上)\s*(?<to>{Subject})",
+        RegexOptions.Compiled);
+
+    // 「第3节由/让/请/叫 数学老师来上」
+    private static readonly Regex TeacherByPattern = new(
+        $@"(?<date>{Date})?\s*(?<part>{Part})\s*第?\s*(?<lesson>{Num})\s*节\s*(?:课)?\s*(?:的)?\s*(?<from>{Subject})?\s*(?:改|换|调)?(?:由|让|请|叫)\s*(?<to>{TeacherSubject})\s*(?:老师|教师)?\s*(?:来|去|代|代课|代上)?上(?:课)?",
+        RegexOptions.Compiled);
+
+    // 「第3节数学课体育老师来上」/「第3节体育老师来上」（没有由/让）
+    private static readonly Regex TeacherDirectPattern = new(
+        $@"(?<date>{Date})?\s*(?<part>{Part})\s*第?\s*(?<lesson>{Num})\s*节\s*(?:课)?\s*(?:的)?\s*(?:(?<from>{TeacherSubject})\s*课\s*)?(?<to>{TeacherSubject})\s*(?:老师|教师)\s*(?:来|去|代|代课|代上)?上(?:课)?",
         RegexOptions.Compiled);
 
     private static readonly Regex PairSamePattern = new(
@@ -47,9 +64,17 @@ public sealed class TiaokeParser
         $@"^(?<from>{Subject})\s*(?:课|课程|老师)?\s*(?:上不了|不上了|有事|临时有事|来不了|请假)?\s*{ChangeVerb}\s*(?<to>{Subject})\s*(?:课|课程)?$",
         RegexOptions.Compiled);
 
-    // 「体育课不上了，改上英语」第二段只有动词 + 新科目，原科目从上一段继承。
+    // 「体育课不上了，改上英语 / 上英语 / 让数学老师上」第二段只有动作 + 新科目，原科目从上一段继承。
     private static readonly Regex SubjectVerbOnlyPattern = new(
-        $@"^(?:那就|那|就)?\s*{ChangeVerb}\s*(?<to>{Subject})\s*(?:课|课程)?$",
+        $@"^(?:那就|那|就)?\s*(?:{ChangeVerb}|上)\s*(?<to>{Subject})\s*(?:课|课程)?$",
+        RegexOptions.Compiled);
+
+    private static readonly Regex PendingTeacherPattern = new(
+        $@"^(?:那就|那|就)?\s*(?:改|换|调)?(?:由|让|请|叫)\s*(?<to>{TeacherSubject})\s*(?:老师|教师)?\s*(?:来|去|代|代课|代上)?上(?:课)?$",
+        RegexOptions.Compiled);
+
+    private static readonly Regex PendingDirectTeacherPattern = new(
+        $@"^(?:那就|那|就)?\s*(?<to>{TeacherSubject})\s*(?:老师|教师)\s*(?:来|去|代|代课|代上)?上(?:课)?$",
         RegexOptions.Compiled);
 
     // 单独一段「体育老师下午有事 / 第3节数学不上了 / 体育课不上了」：
@@ -114,7 +139,11 @@ public sealed class TiaokeParser
         && AcceptDropTokens.Any(token => text.Contains(token, StringComparison.Ordinal));
 
     /// <summary>这条文本是否像是给我们插件的指令（决定要不要进解析流程）。</summary>
-    public bool MentionsCommand(string text, string keyword)
+    /// <param name="allowLooseNaturalLanguage">
+    /// 正式通知来源（小橙看班）允许更宽松的纯科目句（「体育改英语」），无需 #调课 或「第X节」；
+    /// QQ 群聊保持严格，避免把「作业改成…」一类闲聊当调课。
+    /// </param>
+    public bool MentionsCommand(string text, string keyword, bool allowLooseNaturalLanguage = false)
     {
         if (string.IsNullOrWhiteSpace(text))
         {
@@ -137,7 +166,12 @@ public sealed class TiaokeParser
             return true;
         }
 
-        return LooksLikeStructuredCommand(normalized);
+        if (LooksLikeStructuredCommand(normalized))
+        {
+            return true;
+        }
+
+        return allowLooseNaturalLanguage && LooksLikeLooseSubjectCommand(normalized);
     }
 
     /// <summary>
@@ -171,7 +205,7 @@ public sealed class TiaokeParser
     }
 
     /// <summary>解析调课 / 撤销指令，可能返回多条。</summary>
-    public TiaokeParseResult Parse(string text, string keyword)
+    public TiaokeParseResult Parse(string text, string keyword, bool allowLooseNaturalLanguage = false)
     {
         if (string.IsNullOrWhiteSpace(text))
         {
@@ -189,6 +223,7 @@ public sealed class TiaokeParser
 
         string payload;
         var trigger = FindTrigger(normalized, keyword);
+        var triggerSpotted = trigger is not null;
         // 「第3节和第5节互换」里「互换」是动作词而不是前缀触发词：触发词若出现在节次之后，不当作前缀。
         if (trigger is { } early
             && LessonRefPattern.Match(normalized) is { Success: true } firstLesson
@@ -206,11 +241,18 @@ public sealed class TiaokeParser
             // 没有触发词、但结构明确（如「第3节数学换体育」）：剥掉 QQ Toast 的「群聊 发送人：」前缀再解析。
             payload = StripToastPrefix(normalized);
         }
+        else if (allowLooseNaturalLanguage && LooksLikeLooseSubjectCommand(normalized))
+        {
+            // 小橙看班的正式通知：允许「体育改英语」「下午体育课换成英语」这类没有节次、没有 #调课 的纯口语。
+            payload = StripToastPrefix(normalized);
+        }
         else
         {
             var shown = string.IsNullOrWhiteSpace(keyword) ? "#调课" : keyword;
             return TiaokeParseResult.Fail($"未找到关键词 {shown}");
         }
+
+        var permitAttend = allowLooseNaturalLanguage || triggerSpotted;
 
         var segments = SplitSegments(payload);
 
@@ -287,6 +329,68 @@ public sealed class TiaokeParser
                 continue;
             }
 
+            // 3.1) 「第3节上英语」：只在有触发词 / 正式通知来源时启用，避免把平常描述当指令。
+            if (permitAttend)
+            {
+                var attend = AttendPattern.Match(segment);
+                if (attend.Success && ParseNumber(attend.Groups["lesson"].Value) is { } attendLesson)
+                {
+                    var from = CleanSubject(attend.Groups["from"].Value, isFrom: true);
+                    var to = CleanSubject(attend.Groups["to"].Value, isFrom: false);
+                    if (to.Length > 0 && !string.Equals(from, to, StringComparison.Ordinal))
+                    {
+                        commands.Add(TiaokeCommand.Apply(
+                            attendLesson,
+                            from,
+                            to,
+                            rawText,
+                            attend.Groups["part"].Value.Trim(),
+                            targetDate: attend.Groups["date"].Value.Trim()));
+                        pending = default;
+                        continue;
+                    }
+                }
+            }
+
+            // 3.2) 「第3节由/让数学老师来上」「第3节数学老师来上」
+            var teacherBy = TeacherByPattern.Match(segment);
+            if (teacherBy.Success && ParseNumber(teacherBy.Groups["lesson"].Value) is { } teacherLesson1)
+            {
+                var from = CleanSubject(teacherBy.Groups["from"].Value, isFrom: true);
+                var to = StripTeacherSuffix(CleanSubject(teacherBy.Groups["to"].Value, isFrom: false));
+                if (to.Length > 0 && !string.Equals(from, to, StringComparison.Ordinal))
+                {
+                    commands.Add(TiaokeCommand.Apply(
+                        teacherLesson1,
+                        from,
+                        to,
+                        rawText,
+                        teacherBy.Groups["part"].Value.Trim(),
+                        targetDate: teacherBy.Groups["date"].Value.Trim()));
+                    pending = default;
+                    continue;
+                }
+            }
+
+            var teacherDirect = TeacherDirectPattern.Match(segment);
+            if (teacherDirect.Success && ParseNumber(teacherDirect.Groups["lesson"].Value) is { } teacherLesson2)
+            {
+                var from = CleanSubject(teacherDirect.Groups["from"].Value, isFrom: true);
+                var to = StripTeacherSuffix(CleanSubject(teacherDirect.Groups["to"].Value, isFrom: false));
+                if (to.Length > 0 && !string.Equals(from, to, StringComparison.Ordinal))
+                {
+                    commands.Add(TiaokeCommand.Apply(
+                        teacherLesson2,
+                        from,
+                        to,
+                        rawText,
+                        teacherDirect.Groups["part"].Value.Trim(),
+                        targetDate: teacherDirect.Groups["date"].Value.Trim()));
+                    pending = default;
+                    continue;
+                }
+            }
+
             // 3.5) 「体育老师下午有事」「第3节数学不上了」：先记住上下文，下一段「改上英语」继承。
             var orphanSegment = segment;
             var orphanPart = StripLeadingTime(ref orphanSegment, out var orphanDate);
@@ -307,25 +411,34 @@ public sealed class TiaokeParser
             if (!string.IsNullOrEmpty(pending.From))
             {
                 var verbOnly = SubjectVerbOnlyPattern.Match(segment);
-                if (verbOnly.Success)
+                string to = verbOnly.Success
+                    ? CleanSubject(verbOnly.Groups["to"].Value, isFrom: false)
+                    : string.Empty;
+                if (to.Length == 0 && PendingTeacherPattern.Match(segment) is { Success: true } teacherPending)
                 {
-                    var to = CleanSubject(verbOnly.Groups["to"].Value, isFrom: false);
-                    if (to.Length > 0 && !string.Equals(pending.From, to, StringComparison.Ordinal))
-                    {
-                        var pendingDate = !string.IsNullOrEmpty(pending.Date)
-                            ? pending.Date
-                            : RelativeDateResolver.Extract(normalized) ?? string.Empty;
-                        commands.Add(TiaokeCommand.Apply(
-                            pending.Lesson,
-                            pending.From,
-                            to,
-                            rawText,
-                            pending.DayPart,
-                            targetTime: pending.DayPart,
-                            targetDate: pendingDate));
-                        pending = default;
-                        continue;
-                    }
+                    to = StripTeacherSuffix(CleanSubject(teacherPending.Groups["to"].Value, isFrom: false));
+                }
+
+                if (to.Length == 0 && PendingDirectTeacherPattern.Match(segment) is { Success: true } directPending)
+                {
+                    to = StripTeacherSuffix(CleanSubject(directPending.Groups["to"].Value, isFrom: false));
+                }
+
+                if (to.Length > 0 && !string.Equals(pending.From, to, StringComparison.Ordinal))
+                {
+                    var pendingDate = !string.IsNullOrEmpty(pending.Date)
+                        ? pending.Date
+                        : RelativeDateResolver.Extract(normalized) ?? string.Empty;
+                    commands.Add(TiaokeCommand.Apply(
+                        pending.Lesson,
+                        pending.From,
+                        to,
+                        rawText,
+                        pending.DayPart,
+                        targetTime: pending.DayPart,
+                        targetDate: pendingDate));
+                    pending = default;
+                    continue;
                 }
 
                 pending = default;
@@ -337,7 +450,7 @@ public sealed class TiaokeParser
             {
                 var subjectSegment = segment;
                 var targetTime = StripLeadingTime(ref subjectSegment, out var dateToken);
-                subjectSegment = StripLeadingFillers(subjectSegment);
+                subjectSegment = StripTrailingChatter(StripLeadingFillers(StripLeadingAnnotations(subjectSegment)));
                 var subjectOnly = SubjectOnlyPattern.Match(subjectSegment);
                 if (subjectOnly.Success)
                 {
@@ -417,9 +530,82 @@ public sealed class TiaokeParser
 
     private static string CleanSegment(string segment)
     {
-        var s = segment.Trim();
+        var s = StripLeadingAnnotations(segment.Trim());
         s = s.TrimStart('：', ':', '-', '—', '–', '、');
-        return s.Trim();
+        return StripTrailingChatter(s.Trim());
+    }
+
+    /// <summary>去掉开头的【班级通知】/[2班] 这类标注与「小橙看班通知：」前缀。</summary>
+    private static string StripLeadingAnnotations(string value)
+    {
+        var text = value.TrimStart();
+        while (text.Length >= 2)
+        {
+            var close = text[0] switch
+            {
+                '【' => '】',
+                '[' => ']',
+                '（' => '）',
+                '(' => ')',
+                _ => '\0',
+            };
+            if (close == '\0')
+            {
+                break;
+            }
+
+            var end = text.IndexOf(close, 1);
+            if (end <= 0 || end > 24)
+            {
+                break;
+            }
+
+            text = text[(end + 1)..].TrimStart();
+        }
+
+        return StripToastPrefix(text);
+    }
+
+    /// <summary>去掉句末的客套尾巴（「…请知悉」「…谢谢」），便于纯口语科目句锚定匹配。</summary>
+    private static string StripTrailingChatter(string value)
+    {
+        var punctuation = new[] { '。', '.', '!', '！', '~', '～', ' ', '\u3000', '，', ',', '、', '；', ';', '：', ':' };
+        var text = value.Trim().TrimEnd(punctuation);
+        string[] suffixes =
+        [
+            "请大家知悉", "收到请回复", "谢谢配合", "谢谢老师", "请知悉", "望周知", "请查收", "辛苦了", "谢谢"
+        ];
+        var changed = true;
+        while (changed)
+        {
+            changed = false;
+            foreach (var suffix in suffixes)
+            {
+                if (text.Length > suffix.Length && text.EndsWith(suffix, StringComparison.Ordinal))
+                {
+                    text = text[..^suffix.Length].Trim().TrimEnd(punctuation);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+
+        return text;
+    }
+
+    private static string StripTeacherSuffix(string value)
+    {
+        if (value.EndsWith("老师", StringComparison.Ordinal) && value.Length > 2)
+        {
+            return value[..^2].Trim();
+        }
+
+        if (value.EndsWith("教师", StringComparison.Ordinal) && value.Length > 2)
+        {
+            return value[..^2].Trim();
+        }
+
+        return value;
     }
 
     /// <summary>没触发词时，QQ Toast 一般带「群聊 李老师：」前缀；剥掉它再给锚定句式匹配。</summary>
@@ -453,7 +639,39 @@ public sealed class TiaokeParser
 
         return SinglePattern.IsMatch(normalizedText)
                || PairSamePattern.IsMatch(normalizedText)
-               || SwapPattern.IsMatch(normalizedText);
+               || SwapPattern.IsMatch(normalizedText)
+               || TeacherByPattern.IsMatch(normalizedText)
+               || TeacherDirectPattern.IsMatch(normalizedText);
+    }
+
+    /// <summary>
+    /// 正式通知来源（小橙看班）的宽松口语判定：允许「体育改英语」「下午体育课换成英语」这类
+    /// 没有节次、没有触发词的句子；QQ 群聊不启用，避免把「作业改成…」一类闲聊当调课。
+    /// </summary>
+    private static bool LooksLikeLooseSubjectCommand(string normalizedText)
+    {
+        if (normalizedText.Length > 160 || QuestionLikePattern.IsMatch(normalizedText))
+        {
+            return false;
+        }
+
+        var text = StripLeadingAnnotations(normalizedText);
+        if (QuestionLikePattern.IsMatch(text))
+        {
+            return false;
+        }
+
+        StripLeadingTime(ref text, out _);
+        text = StripTrailingChatter(StripLeadingFillers(StripLeadingAnnotations(text)));
+        if (text.Length == 0)
+        {
+            return false;
+        }
+
+        return SubjectOnlyPattern.IsMatch(text)
+               || AttendPattern.IsMatch(text)
+               || TeacherByPattern.IsMatch(text)
+               || TeacherDirectPattern.IsMatch(text);
     }
 
     private readonly record struct TriggerHit(int Index, int Length);
@@ -622,6 +840,7 @@ public sealed class TiaokeParser
 
         s = s.Trim();
         if (s.Length == 0
+            || s is "了" or "啦" or "吧" or "哦" or "呀" or "啊" or "呗" or "嘛" or "呢" or "不"
             || s.Contains("什么", StringComparison.Ordinal)
             || s.Contains("啥", StringComparison.Ordinal)
             || s.Contains("哪", StringComparison.Ordinal)

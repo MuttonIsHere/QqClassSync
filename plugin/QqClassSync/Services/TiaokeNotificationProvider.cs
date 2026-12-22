@@ -251,6 +251,12 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
     private async Task HandleTextAsync(string text, string source, string sender, CancellationToken cancellationToken)
     {
         _currentSender = string.IsNullOrWhiteSpace(sender) ? source : sender;
+        var isExternal = !string.Equals(source, "QQ", StringComparison.OrdinalIgnoreCase);
+        if (isExternal)
+        {
+            // 外部来源（小橙看班）没有 QQ Toast 日志，进来先留一条摘要，便于排查「通知没识别」。
+            TiaokeLog.Info(_logger, "收到外部消息（来源：{Source}）：{Preview}", source, Preview(text));
+        }
 
         // 反问优先：老师回复「#确认 3」时，把候选节次填回原指令再执行。
         if (_pendingClarification is { } pendingClarification)
@@ -318,7 +324,7 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
         // 入口闸门：
         //   - 命中关键词/撤销词 → 走正则（快、免费）；
         //   - AI 已配置且消息像调课意图（如「今天第三节课不上了，让数学老师来上」）→ 允许进入 AI。
-        var mentionsCommand = _parser.MentionsCommand(text, _settings.Keyword);
+        var mentionsCommand = _parser.MentionsCommand(text, _settings.Keyword, allowLooseNaturalLanguage: isExternal);
         var looksLikeIntent = AiParsePolicy.LooksLikeIntent(text);
         var aiReady = _aiParser.IsConfigured;
 
@@ -336,12 +342,17 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
         var aiCandidate = aiReady && looksLikeIntent;
         if (!mentionsCommand && !aiCandidate)
         {
+            if (isExternal)
+            {
+                TiaokeLog.Info(_logger, "外部消息未命中调课触发词 / 句式，已忽略（来源：{Source}）", source);
+            }
+
             return;
         }
 
         // 先用正则：命中就结束（快、免费、离线可靠）。
         // 没命中且 AI 候选时，才尝试 AI 模糊解析；AI 不可用/失败会返回 null，自动回退。
-        var parse = _parser.Parse(text, _settings.Keyword);
+        var parse = _parser.Parse(text, _settings.Keyword, allowLooseNaturalLanguage: isExternal);
         var fromAi = false;
         string? aiFailureReason = null;
         if (!parse.Success && aiCandidate)
@@ -361,6 +372,11 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
 
         if (!parse.Success)
         {
+            if (mentionsCommand || isExternal)
+            {
+                TiaokeLog.Warn(_logger, "调课解析失败（来源：{Source}）：{Reason}", source, parse.Reason);
+            }
+
             if (aiFailureReason is not null)
             {
                 Show("AI 调课未执行", $"{Prefix(source)}{aiFailureReason}");
@@ -417,6 +433,23 @@ public sealed class TiaokeNotificationProvider : NotificationProviderBase, IHost
         }
 
         await ApplyCommandsAndNotifyAsync(commands, source, cancellationToken);
+    }
+
+    /// <summary>日志摘要：压成单行并限制长度（小橙看班通知可能带换行）。</summary>
+    private static string Preview(string? text, int maxChars = 120)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return string.Empty;
+        }
+
+        var oneLine = text.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        while (oneLine.Contains("  ", StringComparison.Ordinal))
+        {
+            oneLine = oneLine.Replace("  ", " ", StringComparison.Ordinal);
+        }
+
+        return oneLine.Length <= maxChars ? oneLine : oneLine[..maxChars] + "…";
     }
 
     /// <summary>把指令列表渲染成「1. 第3节 语文→数学；2. 第5节 英语→物理」。</summary>

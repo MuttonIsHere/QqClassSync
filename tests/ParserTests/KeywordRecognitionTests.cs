@@ -106,7 +106,50 @@ internal static class KeywordRecognitionTests
             subjects);
         failed += Check(duplicated.IsAmbiguous && duplicated.Candidates.Count == 2, "同科目出现两节时才返回候选反问");
 
+        Console.WriteLine("-- 小橙看班通知 / 宽松口语（仅外部来源） --");
+        failed += Check(!parser.MentionsCommand("体育改英语", "#调课"), "QQ 群聊默认不启用无节次宽松识别");
+        failed += Check(parser.MentionsCommand("体育改英语", "#调课", allowLooseNaturalLanguage: true),
+            "小橙看班来源：无 #调课、无节次的「体育改英语」进入解析");
+        failed += CheckLoose(parser, "体育改英语", 0, "体育", "英语", "", "");
+        failed += CheckLoose(parser, "数学换成体育", 0, "数学", "体育", "", "");
+        failed += CheckLoose(parser, "【班级通知】下午体育课换成英语，请知悉", 0, "体育", "英语", "", "下午");
+        failed += CheckLoose(parser, "小橙看班通知：数学换成体育", 0, "数学", "体育", "", "");
+        failed += CheckLoose(parser, "下午第3节上体育", 3, "", "体育", "下午", "");
+        failed += Check(!parser.MentionsCommand("下午第3节上体育", "#调课"), "QQ 无触发词时「第3节上体育」不当作指令");
+
+        Console.WriteLine("-- 更多口语句式（教师代课 / 节课的 / 上科） --");
+        failed += CheckSingle(parser, "换课 下午第三节课的数学换成体育", 3, "数学", "体育", dayPart: "下午");
+        failed += CheckSingle(parser, "#调课 第3节上英语", 3, "", "英语");
+        failed += CheckSingle(parser, "#调课 第3节让体育老师来上", 3, "", "体育");
+        failed += CheckSingle(parser, "#调课 第3节数学课由体育老师上", 3, "数学", "体育");
+        failed += CheckSingle(parser, "#调课 第3节体育老师来上", 3, "", "体育");
+        failed += CheckSingle(parser, "#调课 第3节数学不上了，上体育", 3, "数学", "体育");
+        failed += CheckSingle(parser, "#调课 第3节数学不上了，让体育老师上", 3, "数学", "体育");
+
         return failed;
+    }
+
+    private static int CheckLoose(
+        TiaokeParser parser,
+        string text,
+        int lesson,
+        string from,
+        string to,
+        string dayPart,
+        string targetTime)
+    {
+        var result = parser.Parse(text, "#调课", allowLooseNaturalLanguage: true);
+        var cmd = result.Success && result.Commands.Count == 1 ? result.Commands[0] : null;
+        var ok = cmd is not null
+                 && cmd.Kind == TiaokeCommandKind.Apply
+                 && cmd.Lesson == lesson
+                 && cmd.FromSubject == from
+                 && cmd.ToSubject == to
+                 && cmd.DayPart == dayPart
+                 && cmd.TargetTime == targetTime;
+        return Report(ok, text, cmd is null
+            ? Dump(result)
+            : $"{cmd.Lesson}|{cmd.DayPart}|{cmd.FromSubject}|{cmd.ToSubject}|{cmd.TargetTime}");
     }
 
     private static int CheckSingle(
